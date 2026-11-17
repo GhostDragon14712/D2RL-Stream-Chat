@@ -56,3 +56,12 @@ UpgradeLog.htm
 # Runtime Logs
 # ==============================================================================
 *.log
+
+# local build output and the harness links this machine makes
+build/
+*.zip
+*.stable_bak
+CMakeLists.local.cmake
+.harness-brief
+.claude/
+.githooks

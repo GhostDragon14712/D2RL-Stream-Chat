@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build D2RLStreamChat (Release)",
+      "type": "shell",
+      "command": "cmake -B build -S . -A x64 && cmake --build build --config Release",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": "$msCompile",
+      "detail": "Builds d2rl-streamchat.dll in Release mode and auto-copies to D2RLoader plugins."
+    },
+    {
+      "label": "Clean Build Folder",
+      "type": "shell",
+      "command": "cmake -E remove_directory build",
+      "problemMatcher": [],
+      "detail": "Removes the build directory for a fresh build."
+    }
+  ]
+}

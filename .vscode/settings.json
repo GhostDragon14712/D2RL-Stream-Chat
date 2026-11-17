@@ -1,0 +1,8 @@
+{
+  "cmake.sourceDirectory": "${workspaceFolder}",
+  "cmake.buildDirectory": "${workspaceFolder}/build",
+  "files.associations": {
+    "*.toml": "toml",
+    "*.rc": "cpp"
+  }
+}
