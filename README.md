@@ -19,7 +19,7 @@ The zip contains a `plugins/` folder and a `config/` folder.
    folder. The loader writes a default config on first run if the file is
    missing.
 3. Start the game and check the loader log for
-   `D2R Stream Chat v1.3.0 loaded successfully!`
+   `D2R Stream Chat v1.3.1 loaded successfully!`
 
 ## Configure
 
@@ -59,10 +59,9 @@ Tagging `v<version>` (`git tag v1.3.1 && git push origin v1.3.1`) runs
 `.github/workflows/release.yml`, which:
 
 1. builds the DLL in Release on a GitHub-hosted Windows runner;
-2. signs it through [SignPath Foundation](https://signpath.org/) when the
-   SignPath variables and secret below are configured;
-3. writes `SHA256SUMS.txt` and publishes the zip with its SHA-256 and a
-   VirusTotal link in the release notes;
+2. signs it with this project's own certificate, `CN=GhostDragon14712`;
+3. writes `SHA256SUMS.txt` and publishes the zip with its SHA-256, a
+   VirusTotal link and the public certificate in the release notes;
 4. attests build provenance, so a download can be tied to this repository and
    commit:
 
@@ -73,29 +72,57 @@ Tagging `v<version>` (`git tag v1.3.1 && git push origin v1.3.1`) runs
 The tag must match `project(D2RLStreamChat VERSION ...)` in `CMakeLists.txt`;
 the workflow refuses a mismatch instead of publishing the wrong version.
 
-### Signing setup (SignPath, free for open source)
+### Signing
 
-Apply at <https://signpath.io/product/open-source>. The certificate is issued to
-SignPath Foundation, so Windows shows that publisher name rather than this
-account. After acceptance, create in SignPath:
+The DLL is signed with a self-signed certificate whose subject is
+`CN=GhostDragon14712`. Windows shows "Unknown publisher" for such a signature,
+so it is not a trust claim and nothing here pretends otherwise. What it does
+give you is a way to tell my build from a repackaged one: the signer, its
+thumbprint and the SHA-256 are published with every release, and the public
+certificate is attached to it as `d2rl-streamchat-selfsigned.cer`.
 
-- a project for this repository, with a `release-signing` policy;
-- an artifact configuration whose root is a `<pe-file>` with path
-  `d2rl-streamchat.dll`.
+To check a download:
 
-Then set these in the repository settings:
+```powershell
+Get-FileHash .\D2RL-StreamChat.<version>.zip -Algorithm SHA256   # matches the release notes
+Get-AuthenticodeSignature .\d2rl-streamchat.dll | Format-List     # signer + thumbprint
+gh attestation verify D2RL-StreamChat.<version>.zip --repo GhostDragon14712/D2RL-Stream-Chat
+```
+
+### Signing setup (one time)
+
+The workflow signs with a `.pfx` holding that certificate and its private key,
+kept as repository secrets and never written into the repository:
 
 | Kind | Name | Value |
 | --- | --- | --- |
-| Variable | `SIGNPATH_ORGANIZATION_ID` | SignPath organization id |
-| Variable | `SIGNPATH_PROJECT_SLUG` | project slug; also the on/off switch |
-| Variable | `SIGNPATH_POLICY_SLUG` | optional, defaults to `release-signing` |
-| Variable | `SIGNPATH_ARTIFACT_CONFIG_SLUG` | optional, defaults to `dll` |
-| Secret | `SIGNPATH_API_TOKEN` | token for a SignPath submitter |
+| Secret | `D2RL_SIGN_PFX` | base64 of the `.pfx` with the `CN=GhostDragon14712` code-signing key |
+| Secret | `D2RL_SIGN_PFX_PASSWORD` | password protecting that `.pfx` |
 | Secret | `VT_API_KEY` | optional; without it the notes still link the hash |
 
-Until `SIGNPATH_PROJECT_SLUG` is set, releases are still built, attested and
-published, just unsigned.
+Without `D2RL_SIGN_PFX` the release still builds, is attested and is published,
+just unsigned. To re-create the secret from the certificate in
+`Cert:\CurrentUser\My`:
+
+```powershell
+$cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+    Where-Object Subject -eq 'CN=GhostDragon14712' | Select-Object -First 1
+$password = Read-Host -AsSecureString 'PFX password'
+$pfx = Join-Path $env:TEMP 'd2rl-signing.pfx'
+Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $password
+[Convert]::ToBase64String([IO.File]::ReadAllBytes($pfx)) |
+    gh secret set D2RL_SIGN_PFX -R GhostDragon14712/D2RL-Stream-Chat
+Remove-Item $pfx
+```
+
+### Optional: a publicly trusted signature
+
+The workflow also supports [SignPath Foundation](https://signpath.org/) for a
+certificate Windows already trusts. It is used only when `D2RL_SIGN_PFX` is
+absent and the SignPath variables are set (`SIGNPATH_ORGANIZATION_ID`,
+`SIGNPATH_PROJECT_SLUG`, optionally `SIGNPATH_POLICY_SLUG` and
+`SIGNPATH_ARTIFACT_CONFIG_SLUG`, secret `SIGNPATH_API_TOKEN`); SignPath publishes
+under its own certificate holder name, not this account.
 
 ### Local release build (self-signed, testing only)
 
@@ -108,8 +135,8 @@ The first run creates a self-signed code-signing certificate in
 `Cert:\CurrentUser\My` (no `.pfx` is written) and exports the public
 certificate to `build/self-sign/d2rl-streamchat-selfsigned.cer`. A self-signed
 signature is **not trusted on other machines**: Windows still shows "Unknown
-publisher" there. It exists to test the signing path and verify your own
-builds; trusted signing is the CI SignPath path above.
+publisher" there. CI signs with the same certificate, so a local build and a
+release carry the same signer and thumbprint.
 
 ## License
 

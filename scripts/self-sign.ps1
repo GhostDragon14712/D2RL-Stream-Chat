@@ -6,11 +6,12 @@ Signs a built binary with a locally generated self-signed code-signing certifica
 The certificate subject defaults to CN=GhostDragon14712 so local release builds
 carry the project identity. A self-signed signature is NOT trusted on another
 machine: Windows shows "Unknown publisher" there, exactly as for an unsigned
-file. It exists to exercise the signing path and to let you verify your own
-builds. Trusted release signing happens in CI through SignPath.
+file. It exists to prove the file is the one this project built and that nobody
+repackaged it after signing.
 
 No .pfx is written: the private key stays in Cert:\CurrentUser\My and only the
-public certificate is exported.
+public certificate is exported. The release workflow imports the same
+certificate from repository secrets and passes -Thumbprint to pick it.
 #>
 [CmdletBinding()]
 param(
@@ -18,6 +19,10 @@ param(
     [string[]]$Path,
 
     [string]$Subject = 'CN=GhostDragon14712',
+
+    # Exact certificate to use. CI passes the thumbprint of the certificate it
+    # imported from secrets, so an older local certificate cannot win the lookup.
+    [string]$Thumbprint,
 
     [string]$TimestampUrl = 'http://timestamp.digicert.com',
 
@@ -48,10 +53,19 @@ function Get-SignTool {
 
 $signtool = Get-SignTool
 
-$cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-    Where-Object { $_.Subject -eq $Subject -and $_.HasPrivateKey } |
-    Sort-Object NotAfter -Descending |
-    Select-Object -First 1
+if ($Thumbprint) {
+    $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $Thumbprint -and $_.HasPrivateKey } |
+        Select-Object -First 1
+    if (-not $cert) {
+        throw "No code-signing certificate with a private key and thumbprint $Thumbprint in Cert:\CurrentUser\My."
+    }
+} else {
+    $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+        Where-Object { $_.Subject -eq $Subject -and $_.HasPrivateKey } |
+        Sort-Object NotAfter -Descending |
+        Select-Object -First 1
+}
 
 if (-not $cert) {
     Write-Host "Creating a self-signed code-signing certificate for $Subject (local testing only)..."

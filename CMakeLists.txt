@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.29)
-project(D2RLStreamChat VERSION 1.3.0 LANGUAGES CXX RC)
+project(D2RLStreamChat VERSION 1.3.1 LANGUAGES CXX RC)
 
 include(FetchContent)
 
@@ -114,10 +114,11 @@ d2rlplugin_embed_config(
     FILE "${GENERATED_DEFAULT_TOML}"
 )
 
-# Optional self-signed Authenticode signature, for local release builds only.
+# Optional self-signed Authenticode signature, for local release builds.
 # A self-signed certificate is not trusted on anyone else's Windows, so this
-# proves integrity, not identity. Trusted release signing happens in CI through
-# SignPath (see .github/workflows/release.yml); CI configures with this OFF.
+# proves the file is ours, not that a publisher is trusted. CI signs with the
+# same certificate after the build (see .github/workflows/release.yml), so CI
+# configures with this OFF to avoid signing the DLL twice.
 option(D2RL_SIGN_SELF "Self-sign the built DLL with a local CN=GhostDragon14712 certificate" OFF)
 if(D2RL_SIGN_SELF)
     if(NOT WIN32)

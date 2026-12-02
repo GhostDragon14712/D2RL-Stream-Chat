@@ -6,8 +6,9 @@ Builds a local Release package, self-signed by default.
 Configures CMake with D2RL_SIGN_SELF=ON, builds Release, then packages the zip
 and SHA256SUMS.txt. The signing certificate is the local self-signed
 CN=GhostDragon14712 one, created on first use. That signature is not trusted on
-other machines; use it to test the signing path, not to claim publisher trust.
-CI builds use SignPath instead (see .github/workflows/release.yml).
+other machines, so do not claim publisher trust with it: it shows the file is
+ours. CI signs releases with the same certificate (see
+.github/workflows/release.yml).
 
 .PARAMETER Version
 Release version. Defaults to the version declared in CMakeLists.txt.
