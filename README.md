@@ -100,8 +100,8 @@ kept as repository secrets and never written into the repository:
 | Secret | `D2RL_SIGN_PFX_PASSWORD` | password protecting that `.pfx` |
 | Secret | `VT_API_KEY` | optional; without it the notes still link the hash |
 
-These two secrets are required: the workflow stops instead of publishing an
-unsigned build. To re-create them from the certificate in
+The two `D2RL_SIGN_PFX` secrets are required: the workflow stops instead of
+publishing an unsigned build. To re-create them from the certificate in
 `Cert:\CurrentUser\My`:
 
 ```powershell
