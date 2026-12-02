@@ -114,11 +114,37 @@ d2rlplugin_embed_config(
     FILE "${GENERATED_DEFAULT_TOML}"
 )
 
+# Optional self-signed Authenticode signature, for local release builds only.
+# A self-signed certificate is not trusted on anyone else's Windows, so this
+# proves integrity, not identity. Trusted release signing happens in CI through
+# SignPath (see .github/workflows/release.yml); CI configures with this OFF.
+option(D2RL_SIGN_SELF "Self-sign the built DLL with a local CN=GhostDragon14712 certificate" OFF)
+if(D2RL_SIGN_SELF)
+    if(NOT WIN32)
+        message(FATAL_ERROR "D2RL_SIGN_SELF is only supported on Windows")
+    endif()
+    find_program(D2RL_POWERSHELL NAMES pwsh powershell)
+    if(NOT D2RL_POWERSHELL)
+        message(FATAL_ERROR "D2RL_SIGN_SELF needs PowerShell (pwsh or powershell)")
+    endif()
+    # Declared before the packaging command below so the DLL copied into the
+    # release folder (and zip) is the signed one.
+    add_custom_command(TARGET D2RLStreamChat POST_BUILD
+        COMMAND "${D2RL_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/self-sign.ps1"
+            -Path "$<TARGET_FILE:D2RLStreamChat>"
+            -CertificateOut "${CMAKE_BINARY_DIR}/self-sign/d2rl-streamchat-selfsigned.cer"
+        COMMENT "Self-signing $<TARGET_FILE_NAME:D2RLStreamChat> (local testing only)"
+        VERBATIM
+    )
+endif()
+
 # Set up release directory: build/release/D2RL-StreamChat <version>/
 set(RELEASE_ROOT_DIR "${CMAKE_BINARY_DIR}/release")
 set(RELEASE_PKG_NAME "D2RL-StreamChat ${PROJECT_VERSION}")
 set(RELEASE_PKG_DIR "${RELEASE_ROOT_DIR}/${RELEASE_PKG_NAME}")
-set(RELEASE_ZIP_FILE "${RELEASE_ROOT_DIR}/${RELEASE_PKG_NAME}.zip")
+# Dotted asset name (no spaces), matching the published release asset.
+set(RELEASE_ZIP_FILE "${RELEASE_ROOT_DIR}/D2RL-StreamChat.${PROJECT_VERSION}.zip")
 
 # Post-build packaging into release directory and .zip archive
 add_custom_command(TARGET D2RLStreamChat POST_BUILD

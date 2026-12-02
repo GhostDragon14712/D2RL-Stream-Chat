@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+      SIGNPATH_POLICY_SLUG: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+      SIGNPATH_ARTIFACT_CONFIG_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'dll' }}
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve version from tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(?<version>\d+\.\d+\.\d+)$') {
+            throw "Tag '$tag' must look like vMAJOR.MINOR.PATCH."
+          }
+          $version = $Matches.version
+          $project = Select-String -Path CMakeLists.txt -Pattern 'project\(D2RLStreamChat VERSION ([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1
+          if (-not $project) {
+            throw 'Could not read the project version from CMakeLists.txt.'
+          }
+          $declared = $project.Matches[0].Groups[1].Value
+          if ($declared -ne $version) {
+            throw "Tag $tag does not match the CMake project version $declared. Bump CMakeLists.txt before tagging."
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Write-Host "Releasing $version"
+
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build -A x64 -DD2RL_SIGN_SELF=OFF
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - name: Upload unsigned DLL for signing
+        id: upload-unsigned
+        if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: d2rl-streamchat-unsigned-${{ github.run_id }}
+          path: build/Release/d2rl-streamchat.dll
+          archive: false
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        id: signpath
+        if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: build/signed
+          skip-decompress: true
+
+      - name: Select the DLL to ship
+        id: dll
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path build/signed -Filter d2rl-streamchat.dll -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($signed) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $signed.FullName
+            if ($signature.Status -ne 'Valid') {
+              throw "The SignPath-signed DLL is not validly signed (status: $($signature.Status))."
+            }
+            Write-Host "Shipping the signed DLL: $($signed.FullName) ($($signature.SignerCertificate.Subject))"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$($signed.FullName)"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
+          } else {
+            $built = Join-Path $env:GITHUB_WORKSPACE 'build/Release/d2rl-streamchat.dll'
+            if (-not (Test-Path -LiteralPath $built)) {
+              throw "Built DLL not found at $built."
+            }
+            Write-Host 'SignPath is not configured for this repository; publishing an unsigned DLL.'
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$built"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=false'
+          }
+
+      - name: Package zip and checksums
+        id: package
+        shell: pwsh
+        run: |
+          ./scripts/package-release.ps1 `
+            -Version '${{ steps.version.outputs.version }}' `
+            -DllPath '${{ steps.dll.outputs.path }}' `
+            -ConfigPath 'build/d2rl-streamchat.toml' `
+            -OutDir 'build/release'
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: build/release/D2RL-StreamChat.${{ steps.version.outputs.version }}.zip
+
+      - name: Submit the zip to VirusTotal
+        id: virustotal
+        if: ${{ env.VT_API_KEY != '' }}
+        shell: pwsh
+        run: |
+          $zip = Get-Item "build/release/D2RL-StreamChat.${{ steps.version.outputs.version }}.zip"
+          try {
+            $response = Invoke-RestMethod -Method Post -Uri 'https://www.virustotal.com/api/v3/files' -Headers @{ 'x-apikey' = $env:VT_API_KEY } -Form @{ file = $zip }
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'uploaded=true'
+            Write-Host "VirusTotal analysis: $($response.data.id)"
+          } catch {
+            Write-Warning "VirusTotal upload failed: $($_.Exception.Message). The notes still link the hash."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'uploaded=false'
+          }
+
+      - name: Write release notes
+        shell: pwsh
+        env:
+          VIRUSTOTAL_UPLOADED: ${{ steps.virustotal.outputs.uploaded }}
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $sha = '${{ steps.package.outputs.sha256 }}'
+          $zip = "D2RL-StreamChat.$version.zip"
+          $vt = "https://www.virustotal.com/gui/file/$sha"
+          if ('${{ steps.dll.outputs.signed }}' -eq 'true') {
+            $signing = 'The DLL is signed with a publicly trusted certificate through SignPath Foundation.'
+          } else {
+            $signing = 'This build is unsigned: SignPath signing is not configured for this repository.'
+          }
+          $scan = if ($env:VIRUSTOTAL_UPLOADED -eq 'true') { ' (scan submitted by the release workflow)' } else { '' }
+          @(
+            "## D2R Stream Chat $version"
+            ''
+            'Twitch and YouTube live chat inside Diablo II: Resurrected, as a D2RLoader plugin.'
+            ''
+            '### Download'
+            ''
+            "- ``$zip`` - plugin DLL, default config, README and MIT licence."
+            ''
+            '### Verify'
+            ''
+            "- SHA-256: ``$sha``"
+            '- ``SHA256SUMS.txt``: the zip and DLL hashes.'
+            "- VirusTotal: $vt$scan"
+            "- Build provenance: ``gh attestation verify $zip --repo $env:GITHUB_REPOSITORY``"
+            ''
+            '### Signing'
+            ''
+            $signing
+            ''
+            'Install steps are in the README inside the zip.'
+          ) | Set-Content -Path release-notes.md -Encoding utf8
+
+      - name: Publish the GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = '${{ steps.version.outputs.version }}'
+          $zip = "build/release/D2RL-StreamChat.$version.zip"
+          $sums = 'build/release/SHA256SUMS.txt'
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sums --clobber
+            gh release edit $tag --notes-file release-notes.md
+          } else {
+            gh release create $tag $zip $sums --title "D2RL Stream Chat $version" --notes-file release-notes.md --verify-tag
+          }
