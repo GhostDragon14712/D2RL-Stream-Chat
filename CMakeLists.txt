@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.29)
-project(D2RLStreamChat VERSION 1.1.0 LANGUAGES CXX RC)
+project(D2RLStreamChat VERSION 1.3.0 LANGUAGES CXX RC)
 
 include(FetchContent)
 
@@ -7,19 +7,31 @@ include(FetchContent)
 set(D2RLPLUGIN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 
-# Check for local PluginSDK or fetch via Git
+# Check for a sibling PluginSDK checkout, otherwise fetch it via Git
+set(_sdk_dir "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../PluginSDK-master/CMakeLists.txt")
-    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../PluginSDK-master" "${CMAKE_CURRENT_BINARY_DIR}/pluginsdk-local" EXCLUDE_FROM_ALL)
+    set(_sdk_dir "${CMAKE_CURRENT_SOURCE_DIR}/../PluginSDK-master")
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../PluginSDK/CMakeLists.txt")
-    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../PluginSDK" "${CMAKE_CURRENT_BINARY_DIR}/pluginsdk-local" EXCLUDE_FROM_ALL)
+    set(_sdk_dir "${CMAKE_CURRENT_SOURCE_DIR}/../PluginSDK")
+endif()
+
+if(_sdk_dir)
+    message(STATUS "D2RLStreamChat: using local Plugin SDK at ${_sdk_dir}")
+    set(_sdk_include "${_sdk_dir}/include")
+    add_subdirectory("${_sdk_dir}" "${CMAKE_CURRENT_BINARY_DIR}/pluginsdk-local" EXCLUDE_FROM_ALL)
 else()
+    # Pinned on purpose: SDK 0.4.0 (plugin ABI 5 headers), commit 27491ca. Following
+    # master rebuilt this plugin against newer headers with no source change, and
+    # because the .rc takes its manifest ABI from the headers that silently moved
+    # the minimum loader version. Bump this by hand when the SDK is taken up.
     FetchContent_Declare(
         PluginSDK
         GIT_REPOSITORY https://github.com/D2RLoader/PluginSDK.git
-        GIT_TAG master
-        GIT_SHALLOW TRUE
+        GIT_TAG 27491caea045acb3b1715ac13a95508c665163be
+        GIT_SHALLOW FALSE
     )
     FetchContent_MakeAvailable(PluginSDK)
+    set(_sdk_include "${pluginsdk_SOURCE_DIR}/include")
 endif()
 
 # Generate the default d2rl-streamchat.toml dynamically in the build directory
@@ -52,12 +64,13 @@ enable_dev_commands = false
 
 [twitch]
 enabled = true
-# Your Twitch channel name (e.g. \"ghostdragon14712\")
+# Your Twitch channel name (e.g. \"mrllamasc\")
 channel = \"\"
 username = \"\"
 # Optional OAuth token to send replies back to Twitch using /tr.
 # If left blank, you will still receive live chat in read-only mode anonymously.
 # (\"https://twitchtokengenerator.com/\")
+# With a token, /tr also shows your message in chat the way a sent Twitch line looks.
 oauth = \"\"
 # Color for the [Twitch] tag and username
 # Working options: white, red, green, blue, gold, gray, tan, orange, yellow, dark_green, purple, light_green
@@ -68,7 +81,7 @@ message_color = \"white\"
 
 [youtube]
 enabled = true
-# Your YouTube handle or channel name (e.g. \"@-Ghost.Dragon\")
+# Your YouTube handle or channel name (e.g. \"@MrLlamaSC\")
 # Automatically detects when you go live without needing a video ID!
 channel = \"\"
 # Color for the [YT] tag and username
@@ -85,9 +98,16 @@ add_library(D2RLStreamChat SHARED
     d2rl-streamchat.rc
 )
 
-target_include_directories(D2RLStreamChat PRIVATE "${pluginsdk_SOURCE_DIR}/include")
+target_include_directories(D2RLStreamChat PRIVATE "${_sdk_include}")
+
+# The .rc manifest ABI must match the one PluginInfo declares.
+target_include_directories(D2RLStreamChat PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(D2RLStreamChat PRIVATE D2RLPlugin::D2RLPlugin)
 target_compile_features(D2RLStreamChat PRIVATE cxx_std_20)
+
+# PluginInfo::version and the log banners come from this, so they cannot drift
+# away from the release package name.
+target_compile_definitions(D2RLStreamChat PRIVATE D2RL_STREAMCHAT_VERSION="${PROJECT_VERSION}")
 
 set_target_properties(D2RLStreamChat PROPERTIES
     OUTPUT_NAME "d2rl-streamchat"

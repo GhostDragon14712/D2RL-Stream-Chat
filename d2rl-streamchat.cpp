@@ -1,21 +1,30 @@
 #define NOMINMAX
+#define SECURITY_WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#include <winhttp.h>
+#include <security.h>
+#include <schannel.h>
 #include <D2RLPlugin/api.h>
 #include <D2RLPlugin/logging.h>
 #include <D2RLPlugin/shared_events.h>
-#include <D2RLPlugin/widgets.h>
+
+#include "plugin_abi.h"
+#ifndef D2RL_STREAMCHAT_VERSION
+#define D2RL_STREAMCHAT_VERSION "0.0.0-dev"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -24,7 +33,8 @@
 #include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "secur32.lib")
 
 namespace {
 
@@ -33,15 +43,18 @@ namespace {
 // ============================================================================
 constexpr D2RL::PluginInfo kPluginInfo = {
     .infoSize = sizeof(D2RL::PluginInfo),
-    .abiVersion = D2RL_PLUGIN_ABI_VERSION,
+    .abiVersion = D2RL_STREAMCHAT_PLUGIN_ABI_VERSION,
     .id = "d2rl-streamchat",
     .name = "D2R Stream Chat",
-    .version = "1.1.0",
+    .version = D2RL_STREAMCHAT_VERSION,
     .author = "GhostDragon14712",
     .description = "Streams Twitch & YouTube live chat directly into D2R native in-game chat.",
     .flags = D2RL::PluginFlags::Client,
     .reserved = {0, 0, 0, 0},
 };
+
+static_assert(D2RL_STREAMCHAT_PLUGIN_ABI_VERSION == D2RL_PLUGIN_ABI_VERSION,
+              "The declared plugin ABI no longer matches the SDK headers; update plugin_abi.h and review the ABI notes.");
 
 enum class Platform : uint8_t {
     Twitch,
@@ -73,7 +86,8 @@ struct ChatMessage {
 static const D2RL::PluginContext* g_context = nullptr;
 static const D2RL::ThreadService* g_threads = nullptr;
 static const D2RL::LifecycleService* g_lifecycle = nullptr;
-static const D2RL::WidgetService* g_widgets = nullptr;
+static const D2RL::ChatCommandService* g_chatCommands = nullptr;
+static const D2RL::HttpService* g_http = nullptr;
 
 static std::atomic<bool> g_inGameSession{false};
 static std::atomic<PrefixMode> g_prefixMode{PrefixMode::Twitch};
@@ -219,10 +233,7 @@ struct D2RStringRef {
 };
 #pragma pack(pop)
 
-using D2RSubmitChatHandlerFn = void(__fastcall*)(void* widget, D2RStringRef* stringRef, uint64_t channel) noexcept;
 using PushClientChatEntryFn = void(__fastcall*)(const D2RStringRef* stringRef, uint8_t color, uint64_t unused, uint64_t arg1, uint64_t arg2, void* ptr1, void* ptr2) noexcept;
-
-constexpr uintptr_t kSubmitChatRva = 0x2E34C0;
 
 static bool PushClientChatDirect(const char* text, uint8_t color = 4) {
     if (!text || !text[0]) return false;
@@ -253,31 +264,6 @@ static bool PushClientChatDirect(const char* text, uint8_t color = 4) {
     }
 }
 
-static bool SubmitChatDirect(const char* text, uint64_t channel = 0) {
-    if (!text || !text[0]) return false;
-    HMODULE hD2R = GetModuleHandleA(NULL);
-    if (!hD2R) return false;
-    uint8_t* base = reinterpret_cast<uint8_t*>(hD2R);
-
-    auto fnSubmit = reinterpret_cast<D2RSubmitChatHandlerFn>(base + kSubmitChatRva);
-
-    char buf[512] = {};
-    size_t len = std::min<size_t>(std::strlen(text), sizeof(buf) - 1);
-    std::memcpy(buf, text, len);
-    buf[len] = '\0';
-
-    D2RStringRef ref{ buf, len };
-
-    __try {
-        fnSubmit(nullptr, reinterpret_cast<D2RStringRef*>(&ref), channel);
-        return true;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        WriteDevLog("[StreamChat] SubmitChatDirect exception: 0x%08X", GetExceptionCode());
-        return false;
-    }
-}
-
 static bool SendToNativeChat(const char* formattedMessage, uint8_t defaultColor = 4) {
     if (!formattedMessage || !formattedMessage[0]) return false;
     // Exclusively client-side delivery: 0 network packets sent in multiplayer/TCP, impossible to spam or grief other players
@@ -298,15 +284,17 @@ static void __cdecl DeliverMessageCallback(const D2RL::PluginContext*, void* use
 }
 
 static void QueueMessageToMainThread(std::string text, uint8_t defaultColor = 4) {
+    // Callers are the Twitch and YouTube worker threads. The line must reach the
+    // UI thread or not at all: calling into the game from here would be an engine
+    // call off the UI thread, which is a crash rather than a missing message.
     if (g_context && g_threads && D2RL::HasThreadServiceField(g_threads, D2RL::ThreadServiceRequiredSize)) {
         auto* qm = new QueuedMessage{ std::move(text), defaultColor };
-        auto res = g_threads->runOnUiThread(g_context, DeliverMessageCallback, qm);
-        if (res == D2RL::Threads::Result::Success) {
+        if (g_threads->runOnUiThread(g_context, DeliverMessageCallback, qm) == D2RL::Threads::Result::Success) {
             return;
         }
         delete qm;
     }
-    SendToNativeChat(text.c_str(), defaultColor);
+    WriteDevLog("[StreamChat] Dropped a chat line: the UI thread queue is unavailable.");
 }
 
 static auto GetCurrentTimeStr() -> std::string {
@@ -422,8 +410,13 @@ static void AddMessage(Platform platform, std::string author, std::string text, 
 }
 
 // ============================================================================
-// High-Performance Twitch IRC Client
+// Twitch IRC Client (TLS only)
 // ============================================================================
+// Twitch documents irc.chat.twitch.tv:6697 as the secure IRC endpoint. The
+// plaintext ports the client used before (6667, then 80) put PASS oauth:<token>
+// on the wire in the clear, so they are gone: there is a single TLS attempt and
+// a failed handshake or certificate check is reported to the player instead of
+// being retried unencrypted.
 static std::atomic<bool> g_twitchRunning{false};
 static std::atomic<bool> g_twitchConnected{false};
 static std::thread g_twitchThread;
@@ -432,11 +425,388 @@ static std::string g_twitchOAuthToken;
 static std::string g_twitchUsername;
 static std::atomic<SOCKET> g_twitchSocket{INVALID_SOCKET};
 
+// Outgoing IRC lines wait here for the worker thread, which is the only thread
+// that touches the TLS context: Schannel must not encrypt from two threads.
+static std::mutex g_twitchSendMutex;
+static std::deque<std::string> g_twitchSendQueue;
+static constexpr size_t kTwitchSendQueueLimit = 64;
+
+// Last connection failure, shown by /twitch status after the chat line scrolls.
+static std::mutex g_twitchErrorMutex;
+static std::string g_twitchLastError;
+
 static void StartTwitchClient(std::string channel);
 
+static auto SecStatusText(SECURITY_STATUS status) -> std::string {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(status));
+    return std::string(buf);
+}
+
+// Minimal blocking TLS client channel for the IRC stream. Certificates are
+// validated by the system chain policy including the host name; a failure is
+// returned as an error and the connection is dropped.
+class TwitchTlsChannel {
+public:
+    TwitchTlsChannel() = default;
+    TwitchTlsChannel(const TwitchTlsChannel&) = delete;
+    TwitchTlsChannel& operator=(const TwitchTlsChannel&) = delete;
+    ~TwitchTlsChannel() { Close(); }
+
+    auto Connect(const char* host, const char* port, std::string& error) -> bool {
+        struct addrinfo hints {}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+            error = std::string("cannot resolve ") + host;
+            return false;
+        }
+
+        SOCKET connected = INVALID_SOCKET;
+        for (struct addrinfo* it = res; it != nullptr; it = it->ai_next) {
+            SOCKET candidate = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+            if (candidate == INVALID_SOCKET) continue;
+            if (connect(candidate, it->ai_addr, static_cast<int>(it->ai_addrlen)) == 0) {
+                connected = candidate;
+                break;
+            }
+            closesocket(candidate);
+        }
+        freeaddrinfo(res);
+
+        if (connected == INVALID_SOCKET) {
+            error = std::string("cannot reach ") + host + ":" + port;
+            return false;
+        }
+
+        // Bound the blocking calls so a stalled peer cannot hold up unload.
+        DWORD timeoutMs = 5000;
+        setsockopt(connected, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+        setsockopt(connected, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+
+        m_sock = connected;
+        m_host = host;
+
+        if (!RunHandshake({}, error)) {
+            Close();
+            return false;
+        }
+        if (!QueryStreamSizes(error)) {
+            Close();
+            return false;
+        }
+        return true;
+    }
+
+    auto Send(const char* data, int size, std::string& error) -> bool {
+        if (!m_streamSizesValid) {
+            error = std::string("TLS stream sizes are unavailable");
+            return false;
+        }
+
+        int offset = 0;
+        while (offset < size) {
+            const unsigned long chunk = std::min<unsigned long>(
+                static_cast<unsigned long>(size - offset), m_streamSizes.cbMaximumMessage);
+
+            // EncryptMessage needs caller-provided header and trailer space in
+            // one contiguous record; passing NULL there fails with
+            // SEC_E_ENCRYPT_FAILURE.
+            const size_t sealedSize = static_cast<size_t>(m_streamSizes.cbHeader) + chunk + m_streamSizes.cbTrailer;
+            std::vector<char> sealed(sealedSize, 0);
+            char* base = sealed.data();
+
+            SecBuffer buffers[4] = {
+                {m_streamSizes.cbHeader, SECBUFFER_STREAM_HEADER, base},
+                {chunk, SECBUFFER_DATA, base + m_streamSizes.cbHeader},
+                {m_streamSizes.cbTrailer, SECBUFFER_STREAM_TRAILER, base + m_streamSizes.cbHeader + chunk},
+                {0, SECBUFFER_EMPTY, nullptr},
+            };
+            std::memcpy(buffers[1].pvBuffer, data + offset, chunk);
+
+            SecBufferDesc desc { SECBUFFER_VERSION, 4, buffers };
+            const SECURITY_STATUS status = EncryptMessage(&m_ctx, 0, &desc, 0);
+            if (status != SEC_E_OK) {
+                error = "TLS encrypt failed (Schannel " + SecStatusText(status) + ")";
+                return false;
+            }
+
+            const unsigned long total = buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer;
+            if (!SendRaw(base, total, error)) return false;
+            offset += static_cast<int>(chunk);
+        }
+        return true;
+    }
+
+    // >0 decrypted bytes, 0 nothing available yet, -1 closed, -2 error.
+    auto Receive(char* out, int capacity, std::string& error) -> int {
+        for (;;) {
+            if (m_plainOffset < m_plain.size()) {
+                const size_t take = std::min<size_t>(m_plain.size() - m_plainOffset, static_cast<size_t>(capacity));
+                std::memcpy(out, m_plain.data() + m_plainOffset, take);
+                m_plainOffset += take;
+                if (m_plainOffset >= m_plain.size()) {
+                    m_plain.clear();
+                    m_plainOffset = 0;
+                }
+                return static_cast<int>(take);
+            }
+
+            const int decrypted = DecryptAvailable(error);
+            if (decrypted < 0) return decrypted;
+            if (decrypted > 0) continue;
+
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(m_sock, &readSet);
+            timeval wait { 0, 100 * 1000 };
+            const int ready = select(0, &readSet, nullptr, nullptr, &wait);
+            if (ready == 0) return 0;
+            if (ready == SOCKET_ERROR) {
+                error = "TLS wait failed (Winsock error " + std::to_string(WSAGetLastError()) + ")";
+                return -2;
+            }
+
+            unsigned char chunk[8192];
+            const int received = recv(m_sock, reinterpret_cast<char*>(chunk), sizeof(chunk), 0);
+            if (received == 0) return -1;
+            if (received < 0) {
+                const int winsockError = WSAGetLastError();
+                if (winsockError == WSAEWOULDBLOCK || winsockError == WSAETIMEDOUT) return 0;
+                error = "TLS read failed (Winsock error " + std::to_string(winsockError) + ")";
+                return -2;
+            }
+            m_raw.insert(m_raw.end(), chunk, chunk + received);
+        }
+    }
+
+    auto Socket() const -> SOCKET { return m_sock; }
+
+    void Close() {
+        if (m_ctxValid) {
+            DeleteSecurityContext(&m_ctx);
+            m_ctxValid = false;
+        }
+        if (m_credValid) {
+            FreeCredentialsHandle(&m_cred);
+            m_credValid = false;
+        }
+        if (m_sock != INVALID_SOCKET) {
+            closesocket(m_sock);
+            m_sock = INVALID_SOCKET;
+        }
+        m_raw.clear();
+        m_plain.clear();
+        m_plainOffset = 0;
+    }
+
+private:
+    auto QueryStreamSizes(std::string& error) -> bool {
+        SecPkgContext_StreamSizes sizes {};
+        const SECURITY_STATUS status = QueryContextAttributesW(&m_ctx, SECPKG_ATTR_STREAM_SIZES, &sizes);
+        if (status != SEC_E_OK) {
+            error = "TLS stream sizes unavailable (Schannel " + SecStatusText(status) + ")";
+            return false;
+        }
+        m_streamSizes = sizes;
+        m_streamSizesValid = true;
+        return true;
+    }
+
+    auto RunHandshake(std::vector<unsigned char> pending, std::string& error) -> bool {
+        if (!m_credValid) {
+            SCHANNEL_CRED cred {};
+            cred.dwVersion = SCHANNEL_CRED_VERSION;
+            cred.dwFlags = SCH_USE_STRONG_CRYPTO;
+            cred.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+            TimeStamp expiry {};
+            const SECURITY_STATUS status = AcquireCredentialsHandleW(
+                nullptr, const_cast<SEC_WCHAR*>(UNISP_NAME_W), SECPKG_CRED_OUTBOUND, nullptr,
+                &cred, nullptr, nullptr, &m_cred, &expiry);
+            if (status != SEC_E_OK) {
+                error = "cannot create TLS credentials (Schannel " + SecStatusText(status) + ")";
+                return false;
+            }
+            m_credValid = true;
+        }
+
+        const std::wstring target(m_host.begin(), m_host.end());
+        // No ISC_REQ_MANUAL_CRED_VALIDATION: Schannel chains and name-checks the
+        // server certificate itself against system policy and `target`, which is
+        // the same check the manual path made with more code.
+        const DWORD requestFlags =
+            ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+            ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
+
+        std::vector<unsigned char> input = std::move(pending);
+
+        for (int step = 0; step < 32; ++step) {
+            SecBuffer outBuffer { 0, SECBUFFER_TOKEN, nullptr };
+            SecBufferDesc outDesc { SECBUFFER_VERSION, 1, &outBuffer };
+            SecBuffer inBuffers[2] = {
+                {static_cast<unsigned long>(input.size()), SECBUFFER_TOKEN, input.empty() ? nullptr : input.data()},
+                {0, SECBUFFER_EMPTY, nullptr},
+            };
+            SecBufferDesc inDesc { SECBUFFER_VERSION, 2, inBuffers };
+
+            DWORD outFlags = 0;
+            TimeStamp expiry {};
+            const SECURITY_STATUS status = InitializeSecurityContextW(
+                &m_cred, m_ctxValid ? &m_ctx : nullptr, const_cast<SEC_WCHAR*>(target.c_str()),
+                requestFlags, 0, 0, input.empty() ? nullptr : &inDesc, 0,
+                &m_ctx, &outDesc, &outFlags, &expiry);
+            m_ctxValid = true;
+
+            if (outBuffer.cbBuffer != 0 && outBuffer.pvBuffer != nullptr) {
+                const bool sent = SendRaw(outBuffer.pvBuffer, outBuffer.cbBuffer, error);
+                FreeContextBuffer(outBuffer.pvBuffer);
+                if (!sent) return false;
+            }
+
+            const bool hasExtra = inBuffers[1].BufferType == SECBUFFER_EXTRA && inBuffers[1].cbBuffer < input.size();
+
+            if (status == SEC_E_OK) {
+                if (hasExtra) {
+                    m_raw.insert(m_raw.end(), input.end() - inBuffers[1].cbBuffer, input.end());
+                }
+                return true;
+            }
+
+            if (status == SEC_I_CONTINUE_NEEDED || status == SEC_E_INCOMPLETE_MESSAGE) {
+                // On SEC_I_CONTINUE_NEEDED Schannel has consumed the input it
+                // understood: only SECBUFFER_EXTRA survives, everything else must
+                // not be fed back. On SEC_E_INCOMPLETE_MESSAGE nothing was
+                // consumed, so the whole buffer is supplied again with more data.
+                if (status == SEC_I_CONTINUE_NEEDED) {
+                    if (hasExtra) {
+                        input.erase(input.begin(), input.end() - inBuffers[1].cbBuffer);
+                    } else {
+                        input.clear();
+                    }
+                }
+                unsigned char chunk[4096];
+                const int received = recv(m_sock, reinterpret_cast<char*>(chunk), sizeof(chunk), 0);
+                if (received == 0) {
+                    error = std::string("the server closed during the TLS handshake");
+                    return false;
+                }
+                if (received < 0) {
+                    error = "TLS handshake read failed (Winsock error " + std::to_string(WSAGetLastError()) + ")";
+                    return false;
+                }
+                input.insert(input.end(), chunk, chunk + received);
+                continue;
+            }
+
+            if (status == SEC_E_UNTRUSTED_ROOT || status == SEC_E_CERT_EXPIRED ||
+                status == SEC_E_WRONG_PRINCIPAL) {
+                error = "the certificate for " + m_host + " was rejected (Schannel " +
+                        SecStatusText(status) + ")";
+                return false;
+            }
+            error = "TLS handshake failed (Schannel " + SecStatusText(status) + ")";
+            return false;
+        }
+
+        error = std::string("TLS handshake did not complete");
+        return false;
+    }
+
+    // 1 plaintext produced, 0 needs more bytes, -1 closed, -2 error.
+    auto DecryptAvailable(std::string& error) -> int {
+        while (!m_raw.empty()) {
+            SecBuffer buffers[4] = {
+                {static_cast<unsigned long>(m_raw.size()), SECBUFFER_DATA, m_raw.data()},
+                {0, SECBUFFER_EMPTY, nullptr},
+                {0, SECBUFFER_EMPTY, nullptr},
+                {0, SECBUFFER_EMPTY, nullptr},
+            };
+            SecBufferDesc desc { SECBUFFER_VERSION, 4, buffers };
+            const SECURITY_STATUS status = DecryptMessage(&m_ctx, &desc, 0, nullptr);
+
+            if (status == SEC_E_INCOMPLETE_MESSAGE) return 0;
+            if (status == SEC_I_CONTEXT_EXPIRED) return -1;
+            if (status == SEC_I_RENEGOTIATE) {
+                std::vector<unsigned char> pending(m_raw.begin(), m_raw.end());
+                m_raw.clear();
+                if (!RunHandshake(std::move(pending), error)) return -2;
+                continue;
+            }
+            if (status != SEC_E_OK) {
+                error = "TLS decrypt failed (Schannel " + SecStatusText(status) + ")";
+                return -2;
+            }
+
+            size_t extraBytes = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (buffers[i].BufferType == SECBUFFER_DATA && buffers[i].cbBuffer != 0) {
+                    m_plain.insert(m_plain.end(),
+                                   static_cast<const char*>(buffers[i].pvBuffer),
+                                   static_cast<const char*>(buffers[i].pvBuffer) + buffers[i].cbBuffer);
+                } else if (buffers[i].BufferType == SECBUFFER_EXTRA) {
+                    extraBytes = buffers[i].cbBuffer;
+                }
+            }
+
+            if (extraBytes != 0 && extraBytes < m_raw.size()) {
+                m_raw.erase(m_raw.begin(), m_raw.end() - extraBytes);
+            } else {
+                m_raw.clear();
+            }
+
+            if (!m_plain.empty()) return 1;
+        }
+        return 0;
+    }
+
+    auto SendRaw(const void* data, unsigned long size, std::string& error) -> bool {
+        const char* bytes = static_cast<const char*>(data);
+        unsigned long sent = 0;
+        while (sent < size) {
+            const int result = send(m_sock, bytes + sent, static_cast<int>(size - sent), 0);
+            if (result == SOCKET_ERROR) {
+                error = "TLS write failed (Winsock error " + std::to_string(WSAGetLastError()) + ")";
+                return false;
+            }
+            sent += static_cast<unsigned long>(result);
+        }
+        return true;
+    }
+
+    SOCKET m_sock = INVALID_SOCKET;
+    std::string m_host;
+    CredHandle m_cred {};
+    CtxtHandle m_ctx {};
+    bool m_credValid = false;
+    bool m_ctxValid = false;
+    std::vector<unsigned char> m_raw;   // received but not yet decrypted
+    std::vector<char> m_plain;          // decrypted, waiting for the reader
+    size_t m_plainOffset = 0;
+    SecPkgContext_StreamSizes m_streamSizes {};
+    bool m_streamSizesValid = false;
+};
+
+static void SetTwitchLastError(const std::string& text) {
+    std::lock_guard<std::mutex> lock(g_twitchErrorMutex);
+    g_twitchLastError = text;
+}
+
+static auto GetTwitchLastError() -> std::string {
+    std::lock_guard<std::mutex> lock(g_twitchErrorMutex);
+    return g_twitchLastError;
+}
+
+static void ReportTwitchConnectionProblem(const std::string& reason) {
+    SetTwitchLastError(reason);
+    WriteLog("[Twitch] %s", reason.c_str());
+    AddMessage(Platform::System, "StreamChat", "Twitch " + reason);
+}
+
+// Outgoing lines are queued for the worker thread. Returns false when there is
+// no secure connection to send them on, so /tr can report the failure.
 static bool SendTwitchMessageToChannel(const std::string& text) {
-    SOCKET s = g_twitchSocket.load();
-    if (s == INVALID_SOCKET || !g_twitchConnected.load()) {
+    if (!g_twitchConnected.load()) {
         return false;
     }
 
@@ -456,8 +826,13 @@ static bool SendTwitchMessageToChannel(const std::string& text) {
 
     char msgBuf[1024];
     std::snprintf(msgBuf, sizeof(msgBuf), "PRIVMSG #%s :%s\r\n", chan.c_str(), cleanText.c_str());
-    int res = send(s, msgBuf, static_cast<int>(std::strlen(msgBuf)), 0);
-    return res != SOCKET_ERROR;
+
+    std::lock_guard<std::mutex> lock(g_twitchSendMutex);
+    if (g_twitchSendQueue.size() >= kTwitchSendQueueLimit) {
+        return false;
+    }
+    g_twitchSendQueue.emplace_back(msgBuf);
+    return true;
 }
 
 static std::string CleanTwitchChannel(std::string input) {
@@ -511,56 +886,27 @@ static bool ParseTwitchPrivmsg(const std::string& line, std::string& author, std
     return !author.empty() && !text.empty();
 }
 
+static void TwitchRetryDelay() {
+    for (int i = 0; i < 50 && g_twitchRunning.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
 static void TwitchWorker(std::string channel) {
     while (g_twitchRunning.load()) {
         g_twitchConnected.store(false);
 
-        const char* ports[] = { "6667", "80" };
-        SOCKET sock = INVALID_SOCKET;
-
-        for (const char* portStr : ports) {
+        TwitchTlsChannel tls;
+        std::string error;
+        if (!tls.Connect("irc.chat.twitch.tv", "6697", error)) {
             if (!g_twitchRunning.load()) break;
-
-            struct addrinfo hints{}, *res = nullptr;
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            hints.ai_protocol = IPPROTO_TCP;
-
-            if (getaddrinfo("irc.chat.twitch.tv", portStr, &hints, &res) != 0 || !res) {
-                continue;
-            }
-
-            sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-            if (sock == INVALID_SOCKET) {
-                freeaddrinfo(res);
-                continue;
-            }
-
-            g_twitchSocket.store(sock);
-
-            DWORD timeoutMs = 2500;
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeoutMs, sizeof(timeoutMs));
-
-            if (connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0) {
-                freeaddrinfo(res);
-                break;
-            }
-
-            g_twitchSocket.store(INVALID_SOCKET);
-            closesocket(sock);
-            sock = INVALID_SOCKET;
-            freeaddrinfo(res);
-        }
-
-        if (sock == INVALID_SOCKET) {
-            if (!g_twitchRunning.load()) break;
-            for (int i = 0; i < 50 && g_twitchRunning.load(); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
+            ReportTwitchConnectionProblem("secure connection failed: " + error +
+                                         ". Retrying in 5s (plaintext fallback removed).");
+            TwitchRetryDelay();
             continue;
         }
 
-        g_twitchConnected.store(true);
+        g_twitchSocket.store(tls.Socket());
 
         std::string oauth;
         std::string nick;
@@ -570,36 +916,63 @@ static void TwitchWorker(std::string channel) {
             nick = g_twitchUsername;
         }
 
-        char handshake[1024];
+        std::string handshake;
         if (!oauth.empty()) {
             if (!oauth.starts_with("oauth:")) {
                 oauth = "oauth:" + oauth;
             }
             if (nick.empty()) nick = channel;
 
-            std::snprintf(handshake, sizeof(handshake),
-                "PASS %s\r\nNICK %s\r\nUSER %s 8 * :%s\r\nCAP REQ :twitch.tv/tags twitch.tv/commands\r\nJOIN #%s\r\n",
-                oauth.c_str(), nick.c_str(), nick.c_str(), nick.c_str(), channel.c_str()
-            );
+            handshake = "PASS " + oauth + "\r\nNICK " + nick + "\r\nUSER " + nick + " 8 * :" + nick +
+                        "\r\nCAP REQ :twitch.tv/tags twitch.tv/commands\r\nJOIN #" + channel + "\r\n";
         } else {
             const uint32_t fanId = 10000 + (static_cast<uint32_t>(std::time(nullptr)) % 89999);
-            std::snprintf(handshake, sizeof(handshake),
-                "PASS SCHMOOPIE\r\nNICK justinfan%u\r\nUSER justinfan%u 8 * :justinfan\r\nCAP REQ :twitch.tv/tags twitch.tv/commands\r\nJOIN #%s\r\n",
-                fanId, fanId, channel.c_str()
-            );
+            const std::string fanName = "justinfan" + std::to_string(fanId);
+            handshake = "PASS SCHMOOPIE\r\nNICK " + fanName + "\r\nUSER " + fanName +
+                        " 8 * :justinfan\r\nCAP REQ :twitch.tv/tags twitch.tv/commands\r\nJOIN #" + channel + "\r\n";
         }
-        send(sock, handshake, static_cast<int>(std::strlen(handshake)), 0);
 
-        WriteLog("[Twitch] Connected to IRC server irc.chat.twitch.tv. Joined #%s successfully (Auth: %s)",
+        if (!tls.Send(handshake.data(), static_cast<int>(handshake.size()), error)) {
+            g_twitchSocket.store(INVALID_SOCKET);
+            ReportTwitchConnectionProblem("secure send failed: " + error + ". Retrying in 5s.");
+            tls.Close();
+            if (!g_twitchRunning.load()) break;
+            TwitchRetryDelay();
+            continue;
+        }
+
+        g_twitchConnected.store(true);
+        SetTwitchLastError("");
+
+        WriteLog("[Twitch] Connected to irc.chat.twitch.tv:6697 over TLS. Joined #%s successfully (Auth: %s)",
             channel.c_str(), oauth.empty() ? "Anonymous justinfan" : "OAuth Token");
-        AddMessage(Platform::System, "StreamChat", "Connected to Twitch #" + channel);
+        AddMessage(Platform::System, "StreamChat", "Connected to Twitch #" + channel + " over TLS");
 
         std::string recvBuffer;
         recvBuffer.reserve(8192);
-        char tempBuf[2048];
+        bool connectionLost = false;
 
         while (g_twitchRunning.load()) {
-            int bytes = recv(sock, tempBuf, sizeof(tempBuf) - 1, 0);
+            // Flush lines queued by /tr or the chat command. Only this thread
+            // encrypts, so Schannel sees a single ordered writer.
+            for (;;) {
+                std::string pending;
+                {
+                    std::lock_guard<std::mutex> lock(g_twitchSendMutex);
+                    if (g_twitchSendQueue.empty()) break;
+                    pending = std::move(g_twitchSendQueue.front());
+                    g_twitchSendQueue.pop_front();
+                }
+                if (!tls.Send(pending.data(), static_cast<int>(pending.size()), error)) {
+                    ReportTwitchConnectionProblem("secure send failed: " + error);
+                    connectionLost = true;
+                    break;
+                }
+            }
+            if (connectionLost) break;
+
+            char tempBuf[2048];
+            const int bytes = tls.Receive(tempBuf, sizeof(tempBuf) - 1, error);
             if (bytes > 0) {
                 tempBuf[bytes] = '\0';
                 recvBuffer.append(tempBuf, bytes);
@@ -612,7 +985,11 @@ static void TwitchWorker(std::string channel) {
 
                     if (line.starts_with("PING")) {
                         std::string pong = "PONG" + line.substr(4) + "\r\n";
-                        send(sock, pong.c_str(), static_cast<int>(pong.size()), 0);
+                        if (!tls.Send(pong.data(), static_cast<int>(pong.size()), error)) {
+                            ReportTwitchConnectionProblem("secure send failed: " + error);
+                            connectionLost = true;
+                            break;
+                        }
                     } else {
                         std::string author, text;
                         if (ParseTwitchPrivmsg(line, author, text)) {
@@ -624,21 +1001,17 @@ static void TwitchWorker(std::string channel) {
                 if (lineStart > 0) {
                     recvBuffer.erase(0, lineStart);
                 }
-            } else if (bytes == 0) {
-                break;
-            } else {
-                int err = WSAGetLastError();
-                if (err != WSAETIMEDOUT) {
-                    break;
+            } else if (bytes < 0) {
+                if (bytes == -2) {
+                    ReportTwitchConnectionProblem("connection error: " + error);
                 }
+                connectionLost = true;
             }
         }
 
         g_twitchConnected.store(false);
-        SOCKET s = g_twitchSocket.exchange(INVALID_SOCKET);
-        if (s != INVALID_SOCKET) {
-            closesocket(s);
-        }
+        g_twitchSocket.store(INVALID_SOCKET);
+        tls.Close();
 
         if (!g_twitchRunning.load()) {
             WriteLog("[Twitch] Disconnected from channel #%s (Client stopped).", channel.c_str());
@@ -646,11 +1019,9 @@ static void TwitchWorker(std::string channel) {
             break;
         }
 
-        WriteLog("[Twitch] Connection lost / closed for #%s. Reconnecting in 5s...", channel.c_str());
+        WriteLog("[Twitch] Connection closed for #%s. Reconnecting over TLS in 5s...", channel.c_str());
         AddMessage(Platform::System, "StreamChat", "Twitch disconnected. Reconnecting in 5s...");
-        for (int i = 0; i < 50 && g_twitchRunning.load(); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
+        TwitchRetryDelay();
     }
 }
 
@@ -660,13 +1031,18 @@ static void StopTwitchClient() {
         WriteLog("[Twitch] Stopping Twitch client (Channel: #%s)...", prevChan.empty() ? "None" : prevChan.c_str());
     }
     g_twitchRunning.store(false);
+    // Shut the socket down to wake the worker; it owns and closes the socket and
+    // the TLS context, so closing here too could free a reused handle.
     SOCKET s = g_twitchSocket.exchange(INVALID_SOCKET);
     if (s != INVALID_SOCKET) {
         shutdown(s, SD_BOTH);
-        closesocket(s);
     }
     if (g_twitchThread.joinable()) {
         g_twitchThread.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_twitchSendMutex);
+        g_twitchSendQueue.clear();
     }
     g_activeTwitchChannel.clear();
     g_twitchConnected.store(false);
@@ -694,11 +1070,6 @@ static std::atomic<bool> g_ytConnected{false};
 static std::thread g_ytThread;
 static std::string g_activeYtTarget; 
 
-// Atomic handles for instant zero-latency cancellation
-static std::atomic<HINTERNET> g_hYtSession{NULL};
-static std::atomic<HINTERNET> g_hYtConnect{NULL};
-static std::atomic<HINTERNET> g_hYtActiveRequest{NULL};
-
 // Condition variable for 0ms interruptible sleeps
 static std::condition_variable g_ytCv;
 static std::mutex g_ytCvMutex;
@@ -719,7 +1090,8 @@ static bool IsYtMsgSeen(const std::string& id) {
     return false;
 }
 
-static const wchar_t* kYtInnertubeKey = L"AIzaSyAO_FJ2SlqU8Q4usACBoqdHbptSemRfVo8";
+static constexpr const char* kYtInnertubeKey = "AIzaSyAO_FJ2SlqU8Q4usACBoqdHbptSemRfVo8";
+static constexpr const char* kYtInnertubeClientVersion = "2.20230622.01.00";
 
 // Sleeps for up to 'ms', but wakes up in 0.01ms if g_ytRunning becomes false
 static bool YtSleep(DWORD ms) {
@@ -788,79 +1160,172 @@ static bool ParseYtMessageBlock(const std::string& block, std::string& outAuthor
     return !outAuthor.empty() && !outText.empty();
 }
 
-static std::string YtExecuteGet(HINTERNET hConnect, const std::wstring& path) {
-    if (!hConnect || !g_ytRunning.load()) return "";
+// ----------------------------------------------------------------------------
+// YouTube transport: the loader's HttpService does the network work, so there
+// are no WinHTTP handles to juggle and cancellation is a documented call.
+// ----------------------------------------------------------------------------
+static constexpr uint32_t kYtHttpTimeoutMs = 15000;
+static constexpr uint32_t kYtMaxResponseBytes = 4U * 1024U * 1024U;
 
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", path.c_str(),
-                                        NULL, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hReq) return "";
+// How long to wait for the loader to consider this plugin active, and how long
+// to wait for a callback that cancel() could not suppress. Both are bounded so a
+// missing callback can only ever cost a fixed delay, never a hang.
+static constexpr uint32_t kYtOwnerWaitMs = 10000;
+static constexpr uint32_t kYtCancelGraceMs = 1000;
 
-    g_hYtActiveRequest.store(hReq);
+// One request in flight. The worker owns it from send() until the callback has
+// run or cancel() has suppressed the callback; only then may it be freed.
+struct YtHttpExchange {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    D2RL::Http::Result result = D2RL::Http::Result::Unavailable;
+    uint32_t status = 0;
+    std::string body;
+};
 
-    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-    WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+static void __cdecl OnYtHttpResponse(const D2RL::PluginContext*, const D2RL::Http::Response* response, void* userData) noexcept {
+    auto* exchange = static_cast<YtHttpExchange*>(userData);
+    if (exchange == nullptr) return;
 
-    std::string response;
-    if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        WinHttpReceiveResponse(hReq, NULL)) {
-        
-        char buf[8192];
-        DWORD bytesRead = 0;
-        while (g_ytRunning.load() && WinHttpReadData(hReq, buf, sizeof(buf), &bytesRead) && bytesRead > 0) {
-            response.append(buf, bytesRead);
+    {
+        std::lock_guard<std::mutex> lock(exchange->mutex);
+        if (response != nullptr) {
+            exchange->result = response->result;
+            exchange->status = response->statusCode;
+            if (response->body != nullptr && response->bodySize != 0) {
+                exchange->body.assign(static_cast<const char*>(response->body), response->bodySize);
+            }
+        }
+        exchange->done = true;
+    }
+    exchange->cv.notify_all();   // nothing below this line touches the exchange
+}
+
+static auto InnertubeHeaders() -> const std::vector<D2RL::Http::Header>& {
+    static const std::vector<D2RL::Http::Header> headers = {
+        {"Content-Type", "application/json"},
+        {"X-YouTube-Client-Name", "1"},
+        {"X-YouTube-Client-Version", kYtInnertubeClientVersion},
+        {"Origin", "https://www.youtube.com"},
+    };
+    return headers;
+}
+
+// Runs on the YouTube worker thread and returns the body of a 2xx response.
+static auto YtHttpRequest(D2RL::Http::Method method, const std::string& url, const std::string& body,
+                          const std::vector<D2RL::Http::Header>& headers, std::string& error) -> std::string {
+    if (g_http == nullptr || g_context == nullptr) {
+        error = "HTTP service unavailable";
+        return {};
+    }
+
+    D2RL::Http::Request request {};
+    request.structSize = D2RL::Http::RequestSize;
+    request.method = method;
+    request.timeoutMs = kYtHttpTimeoutMs;
+    request.url = url.c_str();
+    request.headerCount = static_cast<uint32_t>(headers.size());
+    request.headers = headers.empty() ? nullptr : headers.data();
+    request.bodySize = static_cast<uint32_t>(body.size());
+    request.body = body.empty() ? nullptr : body.data();
+    request.maxResponseSize = kYtMaxResponseBytes;
+
+    auto exchange = std::make_unique<YtHttpExchange>();
+    D2RL::Http::RequestHandle handle = D2RL::Http::InvalidRequestHandle;
+
+    // The first lookup runs while the plugin is still loading, and the loader
+    // refuses requests from a plugin that is not active yet. Wait that out
+    // rather than telling the user their live stream is offline.
+    const auto ownerDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kYtOwnerWaitMs);
+    D2RL::Http::Result sent = D2RL::Http::Result::Unavailable;
+    for (;;) {
+        if (!g_ytRunning.load()) {
+            error = "client stopped";
+            return {};
+        }
+        sent = g_http->send(g_context, &request, OnYtHttpResponse, exchange.get(), &handle);
+        if (sent != D2RL::Http::Result::OwnerInactive) break;
+        if (std::chrono::steady_clock::now() >= ownerDeadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    if (sent != D2RL::Http::Result::Success) {
+        // send() refused the request, so no callback was queued for it.
+        error = "HTTP send failed (result " + std::to_string(static_cast<uint32_t>(sent)) + ")";
+        return {};
+    }
+
+    // Wait for the callback, or for a stop, or for the loader's own timeout plus
+    // a grace, so a callback that never arrives cannot hold this thread.
+    const auto responseDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kYtHttpTimeoutMs + kYtCancelGraceMs);
+    bool stopped = false;
+    for (;;) {
+        std::unique_lock<std::mutex> lock(exchange->mutex);
+        if (exchange->cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return exchange->done; })) {
+            break;
+        }
+        if (!g_ytRunning.load()) {
+            stopped = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= responseDeadline) break;
+    }
+
+    bool completed = false;
+    {
+        std::lock_guard<std::mutex> lock(exchange->mutex);
+        completed = exchange->done;
+    }
+
+    if (!completed) {
+        // Success suppresses the callback, so the exchange is ours again. Busy
+        // means it is queued or running: wait for it briefly, and if it still
+        // never lands, leak the exchange rather than free memory a callback
+        // could write into.
+        if (g_http->cancel(g_context, handle) != D2RL::Http::Result::Success) {
+            std::unique_lock<std::mutex> lock(exchange->mutex);
+            exchange->cv.wait_for(lock, std::chrono::milliseconds(kYtCancelGraceMs),
+                                  [&] { return exchange->done; });
+            completed = exchange->done;
+        }
+        if (!completed) {
+            (void)exchange.release();
+            error = stopped ? "request cancelled" : "request timed out";
+            return {};
         }
     }
 
-    g_hYtActiveRequest.store(NULL);
-    WinHttpCloseHandle(hReq);
-    return response;
-}
-
-static std::string YtExecutePost(HINTERNET hConnect, const std::wstring& path, const std::string& jsonBody) {
-    if (!hConnect || !g_ytRunning.load()) return "";
-
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
-                                        NULL, WINHTTP_NO_REFERER,
-                                        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (!hReq) return "";
-
-    g_hYtActiveRequest.store(hReq);
-
-    DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
-    WinHttpSetOption(hReq, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
-
-    LPCWSTR headers = L"Content-Type: application/json\r\n"
-                      L"X-YouTube-Client-Name: 1\r\n"
-                      L"X-YouTube-Client-Version: 2.20230622.01.00\r\n"
-                      L"Origin: https://www.youtube.com\r\n";
-
-    std::string response;
-    if (WinHttpSendRequest(hReq, headers, (DWORD)-1, (LPVOID)jsonBody.c_str(), (DWORD)jsonBody.length(), (DWORD)jsonBody.length(), 0) &&
-        WinHttpReceiveResponse(hReq, NULL)) {
-        
-        char buf[8192];
-        DWORD bytesRead = 0;
-        while (g_ytRunning.load() && WinHttpReadData(hReq, buf, sizeof(buf), &bytesRead) && bytesRead > 0) {
-            response.append(buf, bytesRead);
+    std::string responseBody;
+    {
+        std::lock_guard<std::mutex> lock(exchange->mutex);
+        if (exchange->result != D2RL::Http::Result::Success) {
+            error = "HTTP request failed (result " + std::to_string(static_cast<uint32_t>(exchange->result)) + ")";
+        } else if (exchange->status < 200 || exchange->status >= 300) {
+            error = "HTTP status " + std::to_string(exchange->status);
+        } else {
+            responseBody = exchange->body;
         }
     }
-
-    g_hYtActiveRequest.store(NULL);
-    WinHttpCloseHandle(hReq);
-    return response;
+    return responseBody;
 }
 
-static std::string ResolveLiveVideoId(HINTERNET hConnect, const std::string& channelHandle) {
+static std::string ResolveLiveVideoId(const std::string& channelHandle) {
     std::string handle = channelHandle;
     while (!handle.empty() && (handle.front() == ' ' || handle.front() == '/')) handle.erase(0, 1);
     if (!handle.starts_with("@") && !handle.starts_with("channel/")) {
         handle = "@" + handle;
     }
 
-    std::wstring path = L"/" + std::wstring(handle.begin(), handle.end()) + L"/live";
-    std::string html = YtExecuteGet(hConnect, path);
-    if (html.empty()) return "";
+    std::string error;
+    const std::string html = YtHttpRequest(
+        D2RL::Http::Method::Get, "https://www.youtube.com/" + handle + "/live", {}, {}, error);
+    if (html.empty()) {
+        if (!error.empty() && g_ytRunning.load()) {
+            WriteDevLog("[YouTube] Live lookup failed: %s", error.c_str());
+        }
+        return "";
+    }
 
     const std::string canonNeedle = "rel=\"canonical\" href=\"https://www.youtube.com/watch?v=";
     size_t pos = html.find(canonNeedle);
@@ -880,21 +1345,11 @@ static std::string ResolveLiveVideoId(HINTERNET hConnect, const std::string& cha
 static void YouTubeWorker(std::string target) {
     g_ytConnected.store(false);
 
-    HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return;
-    g_hYtSession.store(hSession);
-
-    WinHttpSetTimeouts(hSession, 1500, 1500, 2000, 2000);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, L"www.youtube.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) {
-        HINTERNET s = g_hYtSession.exchange(NULL);
-        if (s) WinHttpCloseHandle(s);
+    if (g_http == nullptr) {
+        WriteLog("[YouTube] HTTP service unavailable; YouTube live chat disabled.");
+        AddMessage(Platform::System, "StreamChat", "YouTube live chat needs D2RLoader 1.4.0 or later.");
         return;
     }
-    g_hYtConnect.store(hConnect);
 
     bool isDirectVideoId = (target.length() == 11 && target.find('/') == std::string::npos && target.find('@') == std::string::npos);
     std::string currentVideoId = isDirectVideoId ? target : "";
@@ -902,7 +1357,7 @@ static void YouTubeWorker(std::string target) {
 
     while (g_ytRunning.load()) {
         if (!isDirectVideoId) {
-            std::string resolved = ResolveLiveVideoId(hConnect, target);
+            std::string resolved = ResolveLiveVideoId(target);
             if (resolved.empty()) {
                 if (!announcedWaiting) {
                     announcedWaiting = true;
@@ -917,12 +1372,13 @@ static void YouTubeWorker(std::string target) {
             announcedWaiting = false;
         }
 
-        std::wstring nextPath = L"/youtubei/v1/next?key=" + std::wstring(kYtInnertubeKey);
-        std::string initPayload = 
-            "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20230622.01.00\",\"hl\":\"en\",\"gl\":\"US\"}},"
+        const std::string nextUrl = std::string("https://www.youtube.com/youtubei/v1/next?key=") + kYtInnertubeKey;
+        std::string initPayload =
+            "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"" + std::string(kYtInnertubeClientVersion) + "\",\"hl\":\"en\",\"gl\":\"US\"}},"
             "\"videoId\":\"" + currentVideoId + "\"}";
 
-        std::string nextResp = YtExecutePost(hConnect, nextPath, initPayload);
+        std::string httpError;
+        std::string nextResp = YtHttpRequest(D2RL::Http::Method::Post, nextUrl, initPayload, InnertubeHeaders(), httpError);
         std::string continuation;
         size_t chatPos = nextResp.find("liveChatRenderer");
         if (chatPos != std::string::npos) {
@@ -946,15 +1402,15 @@ static void YouTubeWorker(std::string target) {
         WriteLog("[YouTube] Connected to YouTube Live Chat successfully! (Target: '%s', Video: %s)", target.c_str(), currentVideoId.c_str());
         AddMessage(Platform::System, "StreamChat", "Connected to YouTube Live Chat! (Video: " + currentVideoId + ")");
 
-        std::wstring pollPath = L"/youtubei/v1/live_chat/get_live_chat?key=" + std::wstring(kYtInnertubeKey);
+        const std::string pollUrl = std::string("https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key=") + kYtInnertubeKey;
         bool firstRun = true;
 
         while (g_ytRunning.load()) {
-            std::string pollPayload = 
-                "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20230622.01.00\"}},"
+            std::string pollPayload =
+                "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"" + std::string(kYtInnertubeClientVersion) + "\"}},"
                 "\"continuation\":\"" + continuation + "\"}";
 
-            std::string resp = YtExecutePost(hConnect, pollPath, pollPayload);
+            std::string resp = YtHttpRequest(D2RL::Http::Method::Post, pollUrl, pollPayload, InnertubeHeaders(), httpError);
 
             std::string nextCont = ExtractJsonValue(resp, "continuation");
             if (!nextCont.empty()) {
@@ -1004,10 +1460,6 @@ static void YouTubeWorker(std::string target) {
         if (!YtSleep(10000)) break;
     }
 
-    HINTERNET c = g_hYtConnect.exchange(NULL);
-    if (c) WinHttpCloseHandle(c);
-    HINTERNET s = g_hYtSession.exchange(NULL);
-    if (s) WinHttpCloseHandle(s);
 }
 
 static void StopYouTubeClient() {
@@ -1020,15 +1472,9 @@ static void StopYouTubeClient() {
     // 1. Instantly wake up any sleeping worker (0ms delay)
     g_ytCv.notify_all();
 
-    // 2. Instantly cancel any in-flight network requests
-    HINTERNET hReq = g_hYtActiveRequest.exchange(NULL);
-    if (hReq) WinHttpCloseHandle(hReq);
-
-    HINTERNET hConn = g_hYtConnect.exchange(NULL);
-    if (hConn) WinHttpCloseHandle(hConn);
-
-    HINTERNET hSess = g_hYtSession.exchange(NULL);
-    if (hSess) WinHttpCloseHandle(hSess);
+    // 2. The worker owns its request: it notices the stop flag within 100ms,
+    //    cancels, and returns. Cancelling here too could suppress a callback the
+    //    worker is still waiting on.
 
     // 3. Thread joins with zero lag
     if (g_ytThread.joinable()) {
@@ -1071,93 +1517,33 @@ static void StartYouTubeClient(std::string target) {
 }
 
 // ============================================================================
-// Trampoline Hook for In-Game /tr Chat Replies
+// /tr through the SDK chat command service
 // ============================================================================
-static uint8_t g_savedBytes[16] = {};
-static void* g_trampolinePtr = nullptr;
-
-static void __fastcall DetourSubmitChatHandler(void* widget, D2RStringRef* stringRef, uint64_t channel) noexcept {
-    if (stringRef && stringRef->data && stringRef->data[0] == '/') {
-        std::string msg(stringRef->data);
-        if (msg.starts_with("/tr ")) {
-            std::string reply = msg.substr(4);
-            bool sent = SendTwitchMessageToChannel(reply);
-            if (g_context) {
-                char buf[256];
-                std::snprintf(buf, sizeof(buf), "[Twitch Reply] %s: '%s'", sent ? "Sent" : "Failed", reply.c_str());
-                g_context->WriteConsoleMessage(buf);
-            }
-            stringRef->data = "";
-            stringRef->length = 0;
-            return;
-        }
-    }
-
-    if (g_trampolinePtr) {
-        auto fnOriginal = reinterpret_cast<D2RSubmitChatHandlerFn>(g_trampolinePtr);
-        fnOriginal(widget, stringRef, channel);
+// The service reports replies in local system chat and sends no packet, which is
+// the same client-only delivery this plugin uses for stream messages. It is the
+// only /tr path: the plugin patches no game code, so there is no RVA to re-find
+// after a game update.
+static void ReplyToChatCommand(const char* text) noexcept {
+    if (g_context && g_chatCommands) {
+        (void)g_chatCommands->reply(g_context, text);
     }
 }
 
-static void InstallSubmitChatHook() {
-    HMODULE hD2R = GetModuleHandleA(NULL);
-    if (!hD2R) {
-        WriteLog("[StreamChat] Failed to install SubmitChat hook (D2R module handle null).");
+static void __cdecl StreamChatReplyCommand(const D2RL::PluginContext*, const char* arguments, void*) noexcept {
+    const char* text = (arguments != nullptr) ? arguments : "";
+    while (*text == ' ' || *text == '\t') ++text;
+
+    if (*text == '\0') {
+        ReplyToChatCommand("[StreamChat] Usage: /tr <message>");
         return;
     }
 
-    uint8_t* base = reinterpret_cast<uint8_t*>(hD2R);
-    uint8_t* target = base + kSubmitChatRva;
-    size_t patchSize = 14;
+    const bool sent = SendTwitchMessageToChannel(text);
 
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(target, 32, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        WriteLog("[StreamChat] Failed to protect SubmitChat memory at RVA 0x%X.", kSubmitChatRva);
-        return;
-    }
-
-    std::memcpy(g_savedBytes, target, patchSize);
-
-    static uint8_t trampoline[64];
-    DWORD oldProt2 = 0;
-    VirtualProtect(trampoline, sizeof(trampoline), PAGE_EXECUTE_READWRITE, &oldProt2);
-
-    std::memcpy(trampoline, g_savedBytes, patchSize);
-
-    uint8_t* jumpBack = trampoline + patchSize;
-    jumpBack[0] = 0x48;
-    jumpBack[1] = 0xB8;
-    *reinterpret_cast<uint8_t**>(jumpBack + 2) = target + patchSize;
-    jumpBack[10] = 0xFF;
-    jumpBack[11] = 0xE0;
-
-    g_trampolinePtr = trampoline;
-
-    target[0] = 0x48;
-    target[1] = 0xB8;
-    *reinterpret_cast<void**>(target + 2) = reinterpret_cast<void*>(DetourSubmitChatHandler);
-    target[10] = 0xFF;
-    target[11] = 0xE0;
-    target[12] = 0x90;
-    target[13] = 0x90;
-
-    VirtualProtect(target, 32, oldProtect, &oldProtect);
-    WriteLog("[StreamChat] Trampoline hook installed at RVA 0x%X for /tr and /ttv chat replies.", kSubmitChatRva);
-}
-
-static void UninstallSubmitChatHook() {
-    if (!g_trampolinePtr) return;
-    HMODULE hD2R = GetModuleHandleA(NULL);
-    if (!hD2R) return;
-
-    uint8_t* target = reinterpret_cast<uint8_t*>(hD2R) + kSubmitChatRva;
-    DWORD oldProtect = 0;
-    if (VirtualProtect(target, 14, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        std::memcpy(target, g_savedBytes, 14);
-        VirtualProtect(target, 14, oldProtect, &oldProtect);
-    }
-    g_trampolinePtr = nullptr;
-    WriteLog("[StreamChat] Trampoline hook uninstalled.");
+    char reply[256];
+    std::snprintf(reply, sizeof(reply), "[Twitch Reply] %s: '%s'", sent ? "Sent" : "Failed", text);
+    ReplyToChatCommand(reply);
+    WriteDevLog("[ChatCommand] /tr handled through the chat command service (sent=%d).", sent ? 1 : 0);
 }
 
 // ============================================================================
@@ -1430,7 +1816,6 @@ struct FeaturedCreator {
 };
 
 static const FeaturedCreator kFeaturedCreators[] = {
-    { "ghostdragon14712",   "@-Ghost.Dragon" },
     { "mrllamasc",          "@MrLlamaSC" },
     { "dbrunski125",        "@Dbrunski125" },
     { "macrobioboi",        "@MacroBioBoi" },
@@ -1580,28 +1965,101 @@ static bool HasTomlKey(const std::string& section, const std::string& key) {
     return false;
 }
 
-static std::string GetTomlSection(const std::string& text, const std::string& sectionName) {
-    std::string tag = "[" + sectionName + "]";
-    size_t s = text.find(tag);
-    if (s == std::string::npos) return "";
-    size_t nextS = text.find("\n[", s + tag.length());
-    if (nextS == std::string::npos) return text.substr(s);
-    return text.substr(s, nextS - s);
+struct TomlSectionRange {
+    size_t start;
+    size_t end;
+};
+
+// Byte range of every [section] table in the file, first to last. Keys searched with
+// HasTomlKey inside one of these ranges are scoped to that table: a duplicate table is
+// invalid TOML, and looking only at the first one is what made the migration append a
+// second [twitch] copy on every load.
+static std::vector<TomlSectionRange> GetTomlSectionRanges(const std::string& text, const std::string& sectionName) {
+    std::vector<TomlSectionRange> ranges;
+    const std::string tag = "[" + sectionName + "]";
+    size_t s = 0;
+    while ((s = text.find(tag, s)) != std::string::npos) {
+        if (s != 0 && text[s - 1] != '\n') { s += tag.length(); continue; }
+        size_t end = text.find("\n[", s + tag.length());
+        ranges.push_back({s, end == std::string::npos ? text.length() : end});
+        s += tag.length();
+    }
+    return ranges;
+}
+
+static std::vector<std::string> GetTomlSections(const std::string& text, const std::string& sectionName) {
+    std::vector<std::string> blocks;
+    for (const auto& range : GetTomlSectionRanges(text, sectionName)) {
+        blocks.push_back(text.substr(range.start, range.end - range.start));
+    }
+    return blocks;
+}
+
+// Offset just past the last non-blank line of a table, so a key inserted there belongs
+// to that table rather than to whatever follows it.
+static size_t TomlSectionBodyEnd(const std::string& text, const TomlSectionRange& range) {
+    size_t insertAt = range.end;
+    size_t pos = range.start;
+    while (pos < range.end) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos || nl > range.end) nl = range.end;
+        std::string line = text.substr(pos, nl - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (!line.empty()) insertAt = (nl < text.length()) ? nl + 1 : text.length();
+        pos = (nl < range.end) ? nl + 1 : range.end;
+    }
+    return insertAt;
+}
+
+// Offset just past the last non-blank line of the first matching [section]. npos when the
+// table is absent.
+static size_t TomlSectionInsertOffset(const std::string& text, const std::string& sectionName) {
+    const auto ranges = GetTomlSectionRanges(text, sectionName);
+    return ranges.empty() ? std::string::npos : TomlSectionBodyEnd(text, ranges.front());
+}
+
+// Before the first [section] header: where a top-level key has to go, so the table
+// that follows does not claim it as one of its own.
+static size_t TomlTopLevelInsertOffset(const std::string& text) {
+    if (!text.empty() && text[0] == '[') return 0;
+    const size_t header = text.find("\n[");
+    return header == std::string::npos ? text.length() : header + 1;
+}
+
+// Resolve a value that may sit under one of several key names, across every table of
+// that name: alias order decides between names, a later table overrides an earlier one.
+static std::string TomlSectionAliasValue(const std::string& text, const std::string& sectionName, std::initializer_list<const char*> aliases) {
+    const auto blocks = GetTomlSections(text, sectionName);
+    for (const char* key : aliases) {
+        std::string found;
+        for (const auto& block : blocks) {
+            std::string value = ExtractTomlValue(block, key);
+            if (!value.empty()) found = value;
+        }
+        if (!found.empty()) return found;
+    }
+    return std::string();
 }
 
 static bool UpdateTomlKeyValue(std::string& tomlText, const std::string& sectionName, const std::string& key, const std::string& newValue) {
     size_t searchStart = 0;
     size_t searchEnd = tomlText.length();
+    TomlSectionRange target{0, 0};
+    bool haveTarget = false;
 
     if (!sectionName.empty()) {
-        std::string secTag = "[" + sectionName + "]";
-        size_t s = tomlText.find(secTag);
-        if (s != std::string::npos) {
-            searchStart = s;
-            size_t nextS = tomlText.find("\n[", s + secTag.length());
-            if (nextS != std::string::npos) {
-                searchEnd = nextS;
+        const auto ranges = GetTomlSectionRanges(tomlText, sectionName);
+        if (!ranges.empty()) {
+            // A reload resolves the key across every table of that name and lets a later one
+            // win, so edit the last table that defines it; when none does, add it to the last
+            // table, which is the copy the reader will see.
+            target = ranges.back();
+            for (const auto& range : ranges) {
+                if (HasTomlKey(tomlText.substr(range.start, range.end - range.start), key)) target = range;
             }
+            haveTarget = true;
+            searchStart = target.start;
+            searchEnd = target.end;
         }
     }
 
@@ -1640,20 +2098,14 @@ static bool UpdateTomlKeyValue(std::string& tomlText, const std::string& section
         pos = lineEnd + 1;
     }
 
-    if (!sectionName.empty()) {
-        std::string secTag = "[" + sectionName + "]";
-        size_t s = tomlText.find(secTag);
-        if (s != std::string::npos) {
-            size_t insertPos = tomlText.find('\n', s);
-            if (insertPos != std::string::npos) {
-                std::string toInsert = "\n" + key + " = " + newValue;
-                tomlText.insert(insertPos, toInsert);
-                return true;
-            }
-        }
+    const std::string eol = (tomlText.find("\r\n") != std::string::npos) ? "\r\n" : "\n";
+
+    if (haveTarget) {
+        tomlText.insert(TomlSectionBodyEnd(tomlText, target), key + " = " + newValue + eol);
+        return true;
     }
 
-    tomlText += "\n" + key + " = " + newValue + "\n";
+    tomlText += eol + key + " = " + newValue + eol;
     return true;
 }
 
@@ -1770,64 +2222,68 @@ static void SyncAndMigrateTomlConfig(const D2RL::PluginContext* context, std::st
         return;
     }
 
-    std::string additions;
+    const std::string eol = (cfg.find("\r\n") != std::string::npos) ? "\r\n" : "\n";
     int missingCount = 0;
 
+    // Top-level keys go above the first [section]; appended at the end of the file
+    // they would silently become members of whatever table came last.
+    std::string topLevel;
     if (!HasTomlKey(cfg, "layout")) {
-        additions += "\n# Chat layout style: \"single\" or \"twoline\"\nlayout = \"twoline\"\n";
+        topLevel += eol + "# Chat layout style: \"single\" or \"twoline\"" + eol + "layout = \"twoline\"" + eol;
         missingCount++;
     }
     if (!HasTomlKey(cfg, "filter_bot_commands")) {
-        additions += "# Filter out automated bot commands starting with '!'\nfilter_bot_commands = true\n";
+        topLevel += "# Filter out automated bot commands starting with '!'" + eol + "filter_bot_commands = true" + eol;
         missingCount++;
     }
     if (!HasTomlKey(cfg, "prefix_mode") && !HasTomlKey(cfg, "twitch_prefix")) {
-        additions += "# Platform tag style: \"ttv\", \"twitch\", or \"none\"\nprefix_mode = \"twitch\"\n";
+        topLevel += "# Platform tag style: \"ttv\", \"twitch\", or \"none\"" + eol + "prefix_mode = \"twitch\"" + eol;
         missingCount++;
     }
     if (!HasTomlKey(cfg, "youtube_prefix_mode") && !HasTomlKey(cfg, "youtube_prefix") && !HasTomlKey(cfg, "yt_prefix")) {
-        additions += "# YouTube platform tag style: \"yt\", \"youtube\", or \"none\"\nyoutube_prefix_mode = \"youtube\"\n";
+        topLevel += "# YouTube platform tag style: \"yt\", \"youtube\", or \"none\"" + eol + "youtube_prefix_mode = \"youtube\"" + eol;
         missingCount++;
     }
     if (!HasTomlKey(cfg, "enable_dev_commands") && !HasTomlKey(cfg, "dev_commands")) {
-        additions += "# Enable developer diagnostic and testing commands\nenable_dev_commands = false\n";
+        topLevel += "# Enable developer diagnostic and testing commands" + eol + "enable_dev_commands = false" + eol;
         missingCount++;
     }
-
-    // Check [twitch] section
-    std::string twSection = GetTomlSection(cfg, "twitch");
-    if (!twSection.empty()) {
-        if (!HasTomlKey(twSection, "prefix_color") && !HasTomlKey(twSection, "name_color") && !HasTomlKey(twSection, "color") && !HasTomlKey(cfg, "twitch_prefix_color")) {
-            additions += "\n[twitch]\nprefix_color = \"purple\"\n";
-            missingCount++;
-        }
-        if (!HasTomlKey(twSection, "message_color") && !HasTomlKey(cfg, "twitch_message_color")) {
-            if (additions.rfind("[twitch]\n") == std::string::npos) additions += "\n[twitch]\n";
-            additions += "message_color = \"white\"\n";
-            missingCount++;
-        }
+    if (!topLevel.empty()) {
+        cfg.insert(TomlTopLevelInsertOffset(cfg), topLevel + eol);
     }
 
-    // Check [youtube] section
-    std::string ytSection = GetTomlSection(cfg, "youtube");
-    if (!ytSection.empty()) {
-        if (!HasTomlKey(ytSection, "prefix_color") && !HasTomlKey(ytSection, "name_color") && !HasTomlKey(ytSection, "color") && !HasTomlKey(cfg, "youtube_prefix_color")) {
-            additions += "\n[youtube]\nprefix_color = \"red\"\n";
-            missingCount++;
+    // Section keys are inserted into the table they belong to. A new [twitch] table
+    // appended at the end was never found by the next load's check, which is why the
+    // same options were added again and again.
+    auto sectionHasKey = [&](const std::string& name, std::initializer_list<const char*> keys) {
+        for (const auto& block : GetTomlSections(cfg, name)) {
+            for (const char* key : keys) {
+                if (HasTomlKey(block, key)) return true;
+            }
         }
-        if (!HasTomlKey(ytSection, "message_color") && !HasTomlKey(cfg, "youtube_message_color")) {
-            if (additions.rfind("[youtube]\n") == std::string::npos) additions += "\n[youtube]\n";
-            additions += "message_color = \"white\"\n";
-            missingCount++;
-        }
+        return false;
+    };
+    auto addSectionKey = [&](const std::string& name, const char* comment, const char* line) {
+        const size_t at = TomlSectionInsertOffset(cfg, name);
+        if (at == std::string::npos) return;
+        cfg.insert(at, std::string(comment) + eol + line + eol);
+        missingCount++;
+    };
+
+    if (!sectionHasKey("twitch", {"prefix_color", "name_color", "color"}) && ExtractTomlValue(cfg, "twitch_prefix_color").empty()) {
+        addSectionKey("twitch", "# Colour of the platform tag and viewer name", "prefix_color = \"purple\"");
+    }
+    if (!sectionHasKey("twitch", {"message_color"}) && ExtractTomlValue(cfg, "twitch_message_color").empty()) {
+        addSectionKey("twitch", "# Colour of the chat message text", "message_color = \"white\"");
+    }
+    if (!sectionHasKey("youtube", {"prefix_color", "name_color", "color"}) && ExtractTomlValue(cfg, "youtube_prefix_color").empty()) {
+        addSectionKey("youtube", "# Colour of the platform tag and viewer name", "prefix_color = \"red\"");
+    }
+    if (!sectionHasKey("youtube", {"message_color"}) && ExtractTomlValue(cfg, "youtube_message_color").empty()) {
+        addSectionKey("youtube", "# Colour of the chat message text", "message_color = \"white\"");
     }
 
     if (missingCount > 0) {
-        cfg += "\n# ------------------------------------------------------------------------------\n";
-        cfg += "# Automatically appended missing configuration options (User settings preserved)\n";
-        cfg += "# ------------------------------------------------------------------------------\n";
-        cfg += additions;
-
         if (context) {
             (void)context->WriteConfig(cfg.c_str());
         }
@@ -1863,7 +2319,7 @@ static auto StreamChatCommand(
             layoutStr,
             devStr,
             g_activeTwitchChannel.empty() ? "None" : g_activeTwitchChannel.c_str(),
-            g_twitchConnected.load() ? "Connected" : "Disconnected",
+            g_twitchConnected.load() ? "Connected (TLS 6697)" : "Disconnected",
             twitchPfx,
             g_twitchPrefixColor.c_str(),
             g_twitchMessageColor.c_str(),
@@ -1874,6 +2330,13 @@ static auto StreamChatCommand(
             g_youtubeMessageColor.c_str()
         );
         cmd->plugin->WriteConsoleMessage(buf);
+        if (!g_twitchConnected.load()) {
+            const std::string lastError = GetTwitchLastError();
+            if (!lastError.empty()) {
+                const std::string line = "[StreamChat] Twitch last failure: " + lastError;
+                cmd->plugin->WriteConsoleMessage(line.c_str());
+            }
+        }
         return D2RL::ConsoleCommandResult::Handled;
     }
 
@@ -2296,7 +2759,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
     g_context = context;
 
     WriteLog("=================================================");
-    WriteLog("[StreamChat] Initializing D2R Stream Chat v1.1.0...");
+    WriteLog("[StreamChat] Initializing D2R Stream Chat v%s...", D2RL_STREAMCHAT_VERSION);
 
     WSADATA wsaData;
     (void)WSAStartup(MAKEWORD(2, 2), &wsaData);
@@ -2329,7 +2792,11 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
         (void)g_lifecycle->registerGameplayEventListener(context, &leftListener, &leftHandle);
     }
 
-    (void)context->QueryService(&g_widgets);
+    if (context->QueryService(&g_http) != D2RL::ServiceQueryResult::Success ||
+        !D2RL::HasHttpServiceField(g_http, D2RL::HttpServiceRequiredSize)) {
+        g_http = nullptr;
+        WriteLog("[StreamChat] HTTP service unavailable; YouTube live chat needs D2RLoader 1.4.0 or later.");
+    }
 
     // Register User Commands
     (void)context->RegisterConsoleCommand("streamchat", StreamChatCommand, "Configure StreamChat options, layout, colors, and status (streamchat help).");
@@ -2341,10 +2808,21 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
     (void)context->RegisterConsoleCommand("testcolor", TestColorCommand, "[DEV] Run color diagnostic tests (testcolor <all|utf8|tag|bracket|ansi>).");
     (void)context->RegisterConsoleCommand("testclientchat", TestClientChatCommand, "[DEV] Test local-only client chat push (testclientchat <text>).");
 
-    // Trampoline hook for in-game /tr chat replies
-    InstallSubmitChatHook();
+    // /tr goes through the loader's chat command service. Nothing here patches
+    // game code, so a game update cannot break in-game Twitch replies.
+    if (context->QueryService(&g_chatCommands) != D2RL::ServiceQueryResult::Success ||
+        !D2RL::HasChatCommandServiceField(g_chatCommands, D2RL::ChatCommandServiceRequiredSize)) {
+        g_chatCommands = nullptr;
+        WriteLog("[StreamChat] Chat command service unavailable; /tr needs D2RLoader 1.4.0 or later.");
+    } else if (g_chatCommands->registerCommand(context, "tr", StreamChatReplyCommand, nullptr) !=
+               D2RL::ChatCommands::Result::Success) {
+        g_chatCommands = nullptr;
+        WriteLog("[StreamChat] /tr registration was refused by the chat command service.");
+    } else {
+        WriteLog("[StreamChat] /tr registered with the chat command service.");
+    }
 
-    AddMessage(Platform::System, "StreamChat", "D2R Stream Chat v1.1.0 loaded!", false);
+    AddMessage(Platform::System, "StreamChat", std::string("D2R Stream Chat v") + D2RL_STREAMCHAT_VERSION + " loaded!", false);
 
     // Read, auto-generate, and migrate config if missing new options
     std::string defaultCh;
@@ -2354,19 +2832,15 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
     SyncAndMigrateTomlConfig(context, cfg);
 
     if (!cfg.empty()) {
-        defaultCh = ExtractTomlValue(cfg, "channel");
-        std::string oauth = ExtractTomlValue(cfg, "oauth");
-        std::string user = ExtractTomlValue(cfg, "username");
-        
-        defaultYt = ExtractTomlValue(cfg, "channel");
-        if (defaultYt.empty() || defaultYt == defaultCh) {
-            size_t ytSection = cfg.find("[youtube]");
-            if (ytSection != std::string::npos) {
-                std::string ytSub = cfg.substr(ytSection);
-                defaultYt = ExtractTomlValue(ytSub, "channel");
-                if (defaultYt.empty()) defaultYt = ExtractTomlValue(ytSub, "youtube_video");
-            }
-        }
+        // Section keys resolve the way the writer targets them: across every table of that
+        // name, the last one wins. A whole-file search used to answer with the [twitch]
+        // channel for [youtube] as well, and always from the first table.
+        defaultCh = TomlSectionAliasValue(cfg, "twitch", {"channel"});
+        std::string oauth = TomlSectionAliasValue(cfg, "twitch", {"oauth"});
+        std::string user = TomlSectionAliasValue(cfg, "twitch", {"username"});
+
+        defaultYt = TomlSectionAliasValue(cfg, "youtube", {"channel"});
+        if (defaultYt.empty()) defaultYt = TomlSectionAliasValue(cfg, "youtube", {"youtube_video"});
 
         std::string pMode = ExtractTomlValue(cfg, "prefix_mode");
         if (pMode.empty()) pMode = ExtractTomlValue(cfg, "twitch_prefix");
@@ -2404,32 +2878,18 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
             g_enableDevCommands.store(false);
         }
 
-        // Color configuration: Prefix/Name color and Message color
+        // Color configuration: Prefix/Name color and Message color. Alias order decides
+        // between key names, and a later table of the same name overrides an earlier one,
+        // so a config that still carries an appended table answers with what was last set.
         std::string twPfxColor = ExtractTomlValue(cfg, "twitch_prefix_color");
         std::string twMsgColor = ExtractTomlValue(cfg, "twitch_message_color");
-        size_t twSection = cfg.find("[twitch]");
-        if (twSection != std::string::npos) {
-            std::string twSub = cfg.substr(twSection);
-            size_t nextSection = twSub.find("\n[", 1);
-            if (nextSection != std::string::npos) twSub = twSub.substr(0, nextSection);
-            if (twPfxColor.empty()) twPfxColor = ExtractTomlValue(twSub, "prefix_color");
-            if (twPfxColor.empty()) twPfxColor = ExtractTomlValue(twSub, "name_color");
-            if (twPfxColor.empty()) twPfxColor = ExtractTomlValue(twSub, "color");
-            if (twMsgColor.empty()) twMsgColor = ExtractTomlValue(twSub, "message_color");
-        }
+        if (twPfxColor.empty()) twPfxColor = TomlSectionAliasValue(cfg, "twitch", {"prefix_color", "name_color", "color"});
+        if (twMsgColor.empty()) twMsgColor = TomlSectionAliasValue(cfg, "twitch", {"message_color"});
 
         std::string ytPfxColor = ExtractTomlValue(cfg, "youtube_prefix_color");
         std::string ytMsgColor = ExtractTomlValue(cfg, "youtube_message_color");
-        size_t ytSectionForColors = cfg.find("[youtube]");
-        if (ytSectionForColors != std::string::npos) {
-            std::string ytSub = cfg.substr(ytSectionForColors);
-            size_t nextSection = ytSub.find("\n[", 1);
-            if (nextSection != std::string::npos) ytSub = ytSub.substr(0, nextSection);
-            if (ytPfxColor.empty()) ytPfxColor = ExtractTomlValue(ytSub, "prefix_color");
-            if (ytPfxColor.empty()) ytPfxColor = ExtractTomlValue(ytSub, "name_color");
-            if (ytPfxColor.empty()) ytPfxColor = ExtractTomlValue(ytSub, "color");
-            if (ytMsgColor.empty()) ytMsgColor = ExtractTomlValue(ytSub, "message_color");
-        }
+        if (ytPfxColor.empty()) ytPfxColor = TomlSectionAliasValue(cfg, "youtube", {"prefix_color", "name_color", "color"});
+        if (ytMsgColor.empty()) ytMsgColor = TomlSectionAliasValue(cfg, "youtube", {"message_color"});
 
         {
             std::lock_guard<std::mutex> lk(g_colorMutex);
@@ -2476,7 +2936,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
         StartYouTubeClient(defaultYt);
     }
 
-    WriteLog("[StreamChat] D2R Stream Chat v1.1.0 loaded successfully!");
+    WriteLog("[StreamChat] D2R Stream Chat v%s loaded successfully!", D2RL_STREAMCHAT_VERSION);
     WriteLog("=================================================");
     return true;
 }
@@ -2484,7 +2944,6 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 D2RL_PLUGIN_EXPORT void D2RLoaderUnloadPlugin() noexcept {
     WriteLog("=================================================");
     WriteLog("[StreamChat] Unloading D2R Stream Chat plugin...");
-    UninstallSubmitChatHook();
     StopTwitchClient();
     StopYouTubeClient();
     WSACleanup();
