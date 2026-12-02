@@ -431,6 +431,25 @@ static std::mutex g_twitchSendMutex;
 static std::deque<std::string> g_twitchSendQueue;
 static constexpr size_t kTwitchSendQueueLimit = 64;
 
+// Twitch echoes our own PRIVMSG back on the same connection. /tr is shown locally the
+// moment it is queued, so the echo is dropped instead of printing the line twice.
+struct SentTwitchEcho {
+    std::string text;
+    std::chrono::steady_clock::time_point at;
+};
+static std::mutex g_sentEchoMutex;
+static std::deque<SentTwitchEcho> g_sentEchoes;
+static constexpr size_t kSentEchoLimit = 16;
+static constexpr std::chrono::seconds kSentEchoWindow{30};
+static std::mutex g_twitchLoginMutex;
+static std::string g_twitchLogin;
+
+static void RememberSentTwitchMessage(const std::string& text) {
+    std::lock_guard<std::mutex> lock(g_sentEchoMutex);
+    while (g_sentEchoes.size() >= kSentEchoLimit) g_sentEchoes.pop_front();
+    g_sentEchoes.push_back({text, std::chrono::steady_clock::now()});
+}
+
 // Last connection failure, shown by /twitch status after the chat line scrolls.
 static std::mutex g_twitchErrorMutex;
 static std::string g_twitchLastError;
@@ -813,6 +832,9 @@ static bool SendTwitchMessageToChannel(const std::string& text) {
     std::string chan;
     {
         std::lock_guard<std::mutex> lock(g_configMutex);
+        // An anonymous connection cannot send: Twitch drops the PRIVMSG, so report the
+        // failure instead of a message that never reached the channel.
+        if (g_twitchOAuthToken.empty()) return false;
         chan = g_activeTwitchChannel;
     }
     if (chan.empty()) return false;
@@ -827,11 +849,15 @@ static bool SendTwitchMessageToChannel(const std::string& text) {
     char msgBuf[1024];
     std::snprintf(msgBuf, sizeof(msgBuf), "PRIVMSG #%s :%s\r\n", chan.c_str(), cleanText.c_str());
 
-    std::lock_guard<std::mutex> lock(g_twitchSendMutex);
-    if (g_twitchSendQueue.size() >= kTwitchSendQueueLimit) {
-        return false;
+    {
+        std::lock_guard<std::mutex> lock(g_twitchSendMutex);
+        if (g_twitchSendQueue.size() >= kTwitchSendQueueLimit) {
+            return false;
+        }
+        g_twitchSendQueue.emplace_back(msgBuf);
     }
-    g_twitchSendQueue.emplace_back(msgBuf);
+
+    RememberSentTwitchMessage(cleanText);
     return true;
 }
 
@@ -855,9 +881,20 @@ static std::string CleanTwitchChannel(std::string input) {
     return input;
 }
 
-static bool ParseTwitchPrivmsg(const std::string& line, std::string& author, std::string& text) {
+static bool ParseTwitchPrivmsg(const std::string& line, std::string& author, std::string& text,
+                               std::string* loginTag = nullptr) {
     size_t priv = line.find(" PRIVMSG #");
     if (priv == std::string::npos) return false;
+
+    // The login tag is the account name, which is what the welcome line reports and
+    // what our own echo is sent as; display-name can differ in case and spacing.
+    if (loginTag != nullptr) {
+        size_t lg = line.find("login=");
+        if (lg != std::string::npos && lg < priv) {
+            size_t semi = line.find(';', lg);
+            if (semi != std::string::npos) *loginTag = line.substr(lg + 6, semi - (lg + 6));
+        }
+    }
 
     size_t textColon = line.find(" :", priv);
     if (textColon == std::string::npos) return false;
@@ -884,6 +921,32 @@ static bool ParseTwitchPrivmsg(const std::string& line, std::string& author, std
     }
 
     return !author.empty() && !text.empty();
+}
+
+static bool SameTwitchIdentity(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty() || a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto left = static_cast<unsigned char>(a[i]);
+        const auto right = static_cast<unsigned char>(b[i]);
+        if (std::tolower(left) != std::tolower(right)) return false;
+    }
+    return true;
+}
+
+// True when this incoming line is the echo of a message we already showed locally.
+// Each remembered send is consumed once, and only our own login can match.
+static bool ConsumeSentTwitchEcho(std::deque<SentTwitchEcho>& queue, const std::string& login,
+                                  const std::string& author, const std::string& text,
+                                  std::chrono::steady_clock::time_point now) {
+    while (!queue.empty() && (now - queue.front().at) > kSentEchoWindow) queue.pop_front();
+    if (login.empty() || !SameTwitchIdentity(author, login)) return false;
+    for (auto it = queue.begin(); it != queue.end(); ++it) {
+        if (it->text == text) {
+            queue.erase(it);
+            return true;
+        }
+    }
+    return false;
 }
 
 static void TwitchRetryDelay() {
@@ -930,6 +993,11 @@ static void TwitchWorker(std::string channel) {
             const std::string fanName = "justinfan" + std::to_string(fanId);
             handshake = "PASS SCHMOOPIE\r\nNICK " + fanName + "\r\nUSER " + fanName +
                         " 8 * :justinfan\r\nCAP REQ :twitch.tv/tags twitch.tv/commands\r\nJOIN #" + channel + "\r\n";
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_twitchLoginMutex);
+            g_twitchLogin = oauth.empty() ? std::string() : nick;
         }
 
         if (!tls.Send(handshake.data(), static_cast<int>(handshake.size()), error)) {
@@ -983,7 +1051,17 @@ static void TwitchWorker(std::string channel) {
                     std::string line = recvBuffer.substr(lineStart, crlf - lineStart);
                     lineStart = crlf + 2;
 
-                    if (line.starts_with("PING")) {
+                    if (!oauth.empty() && line.rfind(":tmi.twitch.tv 001 ", 0) == 0) {
+                        // The welcome line names the authenticated login, which is the
+                        // author our own messages will be echoed back as.
+                        const size_t start = std::strlen(":tmi.twitch.tv 001 ");
+                        const size_t end = line.find(' ', start);
+                        std::string login = line.substr(start, end == std::string::npos ? std::string::npos : end - start);
+                        if (!login.empty()) {
+                            std::lock_guard<std::mutex> lock(g_twitchLoginMutex);
+                            g_twitchLogin = login;
+                        }
+                    } else if (line.starts_with("PING")) {
                         std::string pong = "PONG" + line.substr(4) + "\r\n";
                         if (!tls.Send(pong.data(), static_cast<int>(pong.size()), error)) {
                             ReportTwitchConnectionProblem("secure send failed: " + error);
@@ -991,9 +1069,25 @@ static void TwitchWorker(std::string channel) {
                             break;
                         }
                     } else {
-                        std::string author, text;
-                        if (ParseTwitchPrivmsg(line, author, text)) {
-                            AddMessage(Platform::Twitch, std::move(author), std::move(text));
+                        std::string author, text, authorLogin;
+                        if (ParseTwitchPrivmsg(line, author, text, &authorLogin)) {
+                            std::string login;
+                            {
+                                std::lock_guard<std::mutex> lock(g_twitchLoginMutex);
+                                login = g_twitchLogin;
+                            }
+                            const std::string& echoAuthor = authorLogin.empty() ? author : authorLogin;
+                            bool ownEcho = false;
+                            {
+                                std::lock_guard<std::mutex> lock(g_sentEchoMutex);
+                                ownEcho = ConsumeSentTwitchEcho(g_sentEchoes, login, echoAuthor, text,
+                                                               std::chrono::steady_clock::now());
+                            }
+                            if (ownEcho) {
+                                WriteDevLog("[Twitch] Own message echoed back; already shown locally.");
+                            } else {
+                                AddMessage(Platform::Twitch, std::move(author), std::move(text));
+                            }
                         }
                     }
                 }
@@ -1539,11 +1633,26 @@ static void __cdecl StreamChatReplyCommand(const D2RL::PluginContext*, const cha
     }
 
     const bool sent = SendTwitchMessageToChannel(text);
+    if (!sent) {
+        ReplyToChatCommand("[StreamChat] /tr failed: Twitch is not connected or no oauth token is configured.");
+        WriteDevLog("[ChatCommand] /tr refused: not connected or no oauth token (sent=0).");
+        return;
+    }
 
-    char reply[256];
-    std::snprintf(reply, sizeof(reply), "[Twitch Reply] %s: '%s'", sent ? "Sent" : "Failed", text);
-    ReplyToChatCommand(reply);
-    WriteDevLog("[ChatCommand] /tr handled through the chat command service (sent=%d).", sent ? 1 : 0);
+    // Show it the way a Twitch message looks, so /tr has feedback in chat instead of
+    // a system line. The connection's echo of this line is dropped by the reader.
+    std::string author;
+    {
+        std::lock_guard<std::mutex> lock(g_twitchLoginMutex);
+        author = g_twitchLogin;
+    }
+    if (author.empty()) {
+        std::lock_guard<std::mutex> lock(g_configMutex);
+        author = g_twitchUsername;
+    }
+    if (author.empty()) author = "you";
+    AddMessage(Platform::Twitch, author, text);
+    WriteDevLog("[ChatCommand] /tr handled through the chat command service (sent=1, shown as '%s').", author.c_str());
 }
 
 // ============================================================================
@@ -1922,6 +2031,7 @@ static std::string GenerateDefaultTomlString(size_t creatorIndex = static_cast<s
     out += "# Optional OAuth token to send replies back to Twitch using /tr.\n";
     out += "# If left blank, you will still receive live chat in read-only mode anonymously.\n";
     out += "# (\"https://twitchtokengenerator.com/\")\n";
+    out += "# With a token, /tr also shows your message in chat the way a sent Twitch line looks.\n";
     out += "oauth = \"\"\n";
     out += "# Color for the [Twitch] tag and username\n";
     out += "# Working options: white, red, green, blue, gold, gray, tan, orange, yellow, dark_green, purple, light_green\n";
