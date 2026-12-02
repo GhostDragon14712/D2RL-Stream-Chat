@@ -17,7 +17,6 @@ endif()
 
 if(_sdk_dir)
     message(STATUS "D2RLStreamChat: using local Plugin SDK at ${_sdk_dir}")
-    set(_sdk_include "${_sdk_dir}/include")
     add_subdirectory("${_sdk_dir}" "${CMAKE_CURRENT_BINARY_DIR}/pluginsdk-local" EXCLUDE_FROM_ALL)
 else()
     # Pinned on purpose: SDK 0.4.0 (plugin ABI 5 headers), commit 27491ca. Following
@@ -28,10 +27,8 @@ else()
         PluginSDK
         GIT_REPOSITORY https://github.com/D2RLoader/PluginSDK.git
         GIT_TAG 27491caea045acb3b1715ac13a95508c665163be
-        GIT_SHALLOW FALSE
     )
     FetchContent_MakeAvailable(PluginSDK)
-    set(_sdk_include "${pluginsdk_SOURCE_DIR}/include")
 endif()
 
 # Generate the default d2rl-streamchat.toml dynamically in the build directory
@@ -97,8 +94,6 @@ add_library(D2RLStreamChat SHARED
     d2rl-streamchat.cpp
     d2rl-streamchat.rc
 )
-
-target_include_directories(D2RLStreamChat PRIVATE "${_sdk_include}")
 
 # The .rc manifest ABI must match the one PluginInfo declares.
 target_include_directories(D2RLStreamChat PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
