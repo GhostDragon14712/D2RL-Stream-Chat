@@ -75,7 +75,8 @@ the workflow refuses a mismatch instead of publishing the wrong version.
 ### Signing
 
 The DLL is signed with a self-signed certificate whose subject is
-`CN=GhostDragon14712`. Windows shows "Unknown publisher" for such a signature,
+`CN=GhostDragon14712` and whose thumbprint is
+`0350368D14DD521DA3116A56671FE3B288E59A0C`. Windows shows "Unknown publisher" for such a signature,
 so it is not a trust claim and nothing here pretends otherwise. What it does
 give you is a way to tell my build from a repackaged one: the signer, its
 thumbprint and the SHA-256 are published with every release, and the public
@@ -85,7 +86,9 @@ To check a download:
 
 ```powershell
 Get-FileHash .\D2RL-StreamChat.<version>.zip -Algorithm SHA256   # matches the release notes
-Get-AuthenticodeSignature .\d2rl-streamchat.dll | Format-List     # signer + thumbprint
+Get-AuthenticodeSignature .\d2rl-streamchat.dll | Format-List     # signer + status
+(Get-AuthenticodeSignature .\d2rl-streamchat.dll).SignerCertificate.Thumbprint
+#   must be 0350368D14DD521DA3116A56671FE3B288E59A0C
 gh attestation verify D2RL-StreamChat.<version>.zip --repo GhostDragon14712/D2RL-Stream-Chat
 ```
 
