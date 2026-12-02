@@ -131,6 +131,12 @@ add_custom_command(TARGET D2RLStreamChat POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy
         "${GENERATED_DEFAULT_TOML}"
         "${RELEASE_PKG_DIR}/config/d2rl-streamchat.toml"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+        "${RELEASE_PKG_DIR}/README.md"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+        "${RELEASE_PKG_DIR}/LICENSE"
     # 2. Package release folder into .zip archive
     COMMAND ${CMAKE_COMMAND} -E chdir "${RELEASE_ROOT_DIR}" ${CMAKE_COMMAND} -E tar "cf" "${RELEASE_ZIP_FILE}" --format=zip "${RELEASE_PKG_NAME}"
     COMMENT "Packaging release to ${RELEASE_PKG_DIR} and creating ${RELEASE_ZIP_FILE}..."
