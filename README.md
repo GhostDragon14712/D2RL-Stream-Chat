@@ -55,7 +55,7 @@ land in `build/release/`.
 
 ## Releases
 
-Tagging `v<version>` (`git tag v1.3.1 && git push origin v1.3.1`) runs
+Tagging `v<version>` (`git tag v1.3.2 && git push origin v1.3.2`) runs
 `.github/workflows/release.yml`, which:
 
 1. builds the DLL in Release on a GitHub-hosted Windows runner;
@@ -100,8 +100,8 @@ kept as repository secrets and never written into the repository:
 | Secret | `D2RL_SIGN_PFX_PASSWORD` | password protecting that `.pfx` |
 | Secret | `VT_API_KEY` | optional; without it the notes still link the hash |
 
-Without `D2RL_SIGN_PFX` the release still builds, is attested and is published,
-just unsigned. To re-create the secret from the certificate in
+These two secrets are required: the workflow stops instead of publishing an
+unsigned build. To re-create them from the certificate in
 `Cert:\CurrentUser\My`:
 
 ```powershell
@@ -114,15 +114,6 @@ Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $password
     gh secret set D2RL_SIGN_PFX -R GhostDragon14712/D2RL-Stream-Chat
 Remove-Item $pfx
 ```
-
-### Optional: a publicly trusted signature
-
-The workflow also supports [SignPath Foundation](https://signpath.org/) for a
-certificate Windows already trusts. It is used only when `D2RL_SIGN_PFX` is
-absent and the SignPath variables are set (`SIGNPATH_ORGANIZATION_ID`,
-`SIGNPATH_PROJECT_SLUG`, optionally `SIGNPATH_POLICY_SLUG` and
-`SIGNPATH_ARTIFACT_CONFIG_SLUG`, secret `SIGNPATH_API_TOKEN`); SignPath publishes
-under its own certificate holder name, not this account.
 
 ### Local release build (self-signed, testing only)
 

@@ -19,15 +19,11 @@ jobs:
   release:
     runs-on: windows-latest
     env:
-      # The project's own code-signing certificate (base64 .pfx + password).
-      # Set as repository secrets; the step that signs is skipped when they are absent.
+      # The project's own code-signing certificate: base64 .pfx + its password.
+      # Repository secrets; the release fails without them rather than shipping
+      # an unsigned build.
       D2RL_SIGN_PFX: ${{ secrets.D2RL_SIGN_PFX }}
       D2RL_SIGN_PFX_PASSWORD: ${{ secrets.D2RL_SIGN_PFX_PASSWORD }}
-      # Optional: publicly trusted signing through SignPath Foundation.
-      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-      SIGNPATH_POLICY_SLUG: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
-      SIGNPATH_ARTIFACT_CONFIG_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'dll' }}
       VT_API_KEY: ${{ secrets.VT_API_KEY }}
 
     steps:
@@ -66,9 +62,11 @@ jobs:
 
       - name: Sign the DLL with the project certificate
         id: selfsign
-        if: ${{ env.D2RL_SIGN_PFX != '' }}
         shell: pwsh
         run: |
+          if (-not $env:D2RL_SIGN_PFX -or -not $env:D2RL_SIGN_PFX_PASSWORD) {
+            throw 'D2RL_SIGN_PFX and D2RL_SIGN_PFX_PASSWORD must be set as repository secrets. Signing is not optional.'
+          }
           $pfx = Join-Path $env:RUNNER_TEMP 'd2rl-signing.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:D2RL_SIGN_PFX))
           try {
@@ -88,83 +86,34 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "thumbprint=$($cert.Thumbprint)"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "subject=$($cert.Subject)"
 
-      - name: Upload unsigned DLL for signing
-        id: upload-unsigned
-        if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && env.D2RL_SIGN_PFX == '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: d2rl-streamchat-unsigned-${{ github.run_id }}
-          path: build/Release/d2rl-streamchat.dll
-          archive: false
-          if-no-files-found: error
-
-      - name: Sign with SignPath
-        id: signpath
-        if: ${{ vars.SIGNPATH_PROJECT_SLUG != '' && env.D2RL_SIGN_PFX == '' }}
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
-          artifact-configuration-slug: ${{ env.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
-          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: build/signed
-          skip-decompress: true
-
       - name: Select the DLL to ship
         id: dll
         shell: pwsh
         run: |
           $built = Join-Path $env:GITHUB_WORKSPACE 'build/Release/d2rl-streamchat.dll'
-          $signpath = Get-ChildItem -Path build/signed -Filter d2rl-streamchat.dll -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-
-          if ($signpath) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $signpath.FullName
-            if ($signature.Status -ne 'Valid') {
-              throw "The SignPath-signed DLL is not validly signed (status: $($signature.Status))."
-            }
-            Write-Host "Shipping the SignPath DLL: $($signature.SignerCertificate.Subject)"
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$($signpath.FullName)"
-            Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "signer=$($signature.SignerCertificate.Subject)"
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "thumbprint=$($signature.SignerCertificate.Thumbprint)"
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "status=$($signature.Status)"
-          } elseif (-not (Test-Path -LiteralPath $built)) {
+          if (-not (Test-Path -LiteralPath $built)) {
             throw "Built DLL not found at $built."
-          } else {
-            $signature = Get-AuthenticodeSignature -LiteralPath $built
-            $cer = Join-Path $env:GITHUB_WORKSPACE 'build/self-sign/d2rl-streamchat-selfsigned.cer'
-            if ($signature.SignerCertificate) {
-              # The self-signed root is not trusted on a fresh runner, so a good
-              # signature reports UnknownError there; a bad one never gets this far.
-              if ($signature.Status -notin @('Valid', 'UnknownError')) {
-                throw "The signed DLL failed verification (status: $($signature.Status))."
-              }
-              if ($signature.SignerCertificate.Subject -ne 'CN=GhostDragon14712') {
-                throw "The DLL is signed by $($signature.SignerCertificate.Subject), not CN=GhostDragon14712."
-              }
-              if (-not (Test-Path -LiteralPath $cer)) {
-                throw "The signing certificate was not exported to $cer."
-              }
-              Write-Host "Shipping the self-signed DLL: $($signature.SignerCertificate.Subject) ($($signature.Status))"
-              Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$built"
-              Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
-              Add-Content -Path $env:GITHUB_OUTPUT -Value "signer=$($signature.SignerCertificate.Subject)"
-              Add-Content -Path $env:GITHUB_OUTPUT -Value "thumbprint=$($signature.SignerCertificate.Thumbprint)"
-              Add-Content -Path $env:GITHUB_OUTPUT -Value "status=$($signature.Status)"
-              Add-Content -Path $env:GITHUB_OUTPUT -Value "cer=$cer"
-            } else {
-              Write-Warning 'No signing certificate is configured for this repository; publishing an unsigned DLL.'
-              Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$built"
-              Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=false'
-              Add-Content -Path $env:GITHUB_OUTPUT -Value 'signer='
-              Add-Content -Path $env:GITHUB_OUTPUT -Value 'thumbprint='
-              Add-Content -Path $env:GITHUB_OUTPUT -Value 'status=NotSigned'
-            }
           }
+          $cer = Join-Path $env:GITHUB_WORKSPACE 'build/self-sign/d2rl-streamchat-selfsigned.cer'
+          $signature = Get-AuthenticodeSignature -LiteralPath $built
+          if (-not $signature.SignerCertificate) {
+            throw 'The built DLL is not signed; refusing to publish it.'
+          }
+          # The self-signed root is not trusted on a fresh runner, so a good
+          # signature reports UnknownError there; a broken one never gets this far.
+          if ($signature.Status -notin @('Valid', 'UnknownError')) {
+            throw "The signed DLL failed verification (status: $($signature.Status))."
+          }
+          if ($signature.SignerCertificate.Subject -ne 'CN=GhostDragon14712') {
+            throw "The DLL is signed by $($signature.SignerCertificate.Subject), not CN=GhostDragon14712."
+          }
+          if (-not (Test-Path -LiteralPath $cer)) {
+            throw "The signing certificate was not exported to $cer."
+          }
+          Write-Host "Shipping the signed DLL: $($signature.SignerCertificate.Subject) ($($signature.Status))"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$built"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "signer=$($signature.SignerCertificate.Subject)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "thumbprint=$($signature.SignerCertificate.Thumbprint)"
 
       - name: Package zip and checksums
         id: package
@@ -200,34 +149,14 @@ jobs:
         shell: pwsh
         env:
           VIRUSTOTAL_UPLOADED: ${{ steps.virustotal.outputs.uploaded }}
-          SIGNED: ${{ steps.dll.outputs.signed }}
           SIGNER: ${{ steps.dll.outputs.signer }}
           THUMBPRINT: ${{ steps.dll.outputs.thumbprint }}
-          HAS_CERT: ${{ steps.dll.outputs.cer != '' }}
         run: |
           $version = '${{ steps.version.outputs.version }}'
           $sha = '${{ steps.package.outputs.sha256 }}'
           $zip = "D2RL-StreamChat.$version.zip"
           $vt = "https://www.virustotal.com/gui/file/$sha"
           $scan = if ($env:VIRUSTOTAL_UPLOADED -eq 'true') { ' (scan submitted by the release workflow)' } else { '' }
-
-          $signing = @()
-          if ($env:SIGNED -eq 'true') {
-            $signing += "The DLL is signed with this project's own certificate, $env:SIGNER (thumbprint $env:THUMBPRINT)."
-            $signing += ''
-            $signing += 'That certificate is self-signed, so Windows shows "Unknown publisher" until you trust it.'
-            if ($env:HAS_CERT -eq 'True') {
-              $signing += 'The public certificate is attached to this release as d2rl-streamchat-selfsigned.cer.'
-            }
-            $signing += ''
-            $signing += 'It is not a trust claim; it is how you tell my build from a repackaged one. Check all three:'
-            $signing += ''
-            $signing += '1. The SHA-256 above matches the zip, and the DLL hash matches SHA256SUMS.txt.'
-            $signing += '2. Get-AuthenticodeSignature on the DLL reports the signer and thumbprint above.'
-            $signing += '3. gh attestation verify proves the zip was built by this repository''s release workflow.'
-          } else {
-            $signing += 'This build is unsigned.'
-          }
 
           $lines = @(
             "## D2R Stream Chat $version"
@@ -247,9 +176,16 @@ jobs:
             ''
             '### Signing'
             ''
-          )
-          $lines += $signing
-          $lines += @(
+            "The DLL is signed with this project's own certificate, $env:SIGNER (thumbprint $env:THUMBPRINT)."
+            ''
+            'That certificate is self-signed, so Windows shows "Unknown publisher" until you trust it.'
+            'The public certificate is attached to this release as d2rl-streamchat-selfsigned.cer.'
+            ''
+            'It is not a trust claim; it is how you tell my build from a repackaged one. Check all three:'
+            ''
+            '1. The SHA-256 above matches the zip, and the DLL hash matches SHA256SUMS.txt.'
+            '2. Get-AuthenticodeSignature on the DLL reports the signer and thumbprint above.'
+            '3. gh attestation verify proves the zip was built by this repository''s release workflow.'
             ''
             'Install steps are in the README inside the zip.'
           )
@@ -259,18 +195,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          HAS_CERT: ${{ steps.dll.outputs.cer != '' }}
         run: |
           $tag = $env:GITHUB_REF_NAME
           $version = '${{ steps.version.outputs.version }}'
           $assets = @(
             "build/release/D2RL-StreamChat.$version.zip"
             'build/release/SHA256SUMS.txt'
+            'build/self-sign/d2rl-streamchat-selfsigned.cer'
           )
-          $cer = 'build/self-sign/d2rl-streamchat-selfsigned.cer'
-          if ($env:HAS_CERT -eq 'True' -and (Test-Path -LiteralPath $cer)) {
-            $assets += $cer
-          }
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
