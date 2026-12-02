@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.29)
-project(D2RLStreamChat VERSION 1.3.1 LANGUAGES CXX RC)
+project(D2RLStreamChat VERSION 1.3.2 LANGUAGES CXX RC)
 
 include(FetchContent)
 

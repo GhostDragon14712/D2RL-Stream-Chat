@@ -19,7 +19,7 @@ The zip contains a `plugins/` folder and a `config/` folder.
    folder. The loader writes a default config on first run if the file is
    missing.
 3. Start the game and check the loader log for
-   `D2R Stream Chat v1.3.1 loaded successfully!`
+   `D2R Stream Chat v1.3.2 loaded successfully!`
 
 ## Configure
 

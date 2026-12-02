@@ -241,7 +241,7 @@ jobs:
             '### Verify'
             ''
             "- SHA-256: ``$sha``"
-            '- ``SHA256SUMS.txt``: the zip and DLL hashes.'
+            "- ``SHA256SUMS.txt``: the zip and DLL hashes."
             "- VirusTotal: $vt$scan"
             "- Build provenance: ``gh attestation verify $zip --repo $env:GITHUB_REPOSITORY``"
             ''

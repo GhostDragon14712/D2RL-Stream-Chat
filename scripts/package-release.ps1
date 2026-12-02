@@ -36,6 +36,14 @@ if (-not $OutDir) {
     $OutDir = Join-Path $RepoRoot 'build/release'
 }
 
+# Make the output directory absolute. Zip entry names are the staging path with
+# its prefix trimmed, so a relative -OutDir against absolute FullName values
+# leaves a mangled prefix in the archive.
+if (-not [System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir = Join-Path $RepoRoot $OutDir
+}
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
+
 $packageName = "D2RL-StreamChat $Version"
 $stageDir = Join-Path $OutDir $packageName
 $zipPath = Join-Path $OutDir "D2RL-StreamChat.$Version.zip"
